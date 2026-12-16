@@ -1,6 +1,6 @@
 # ADR-0003: Configuration Domains, Policy Lifecycle, Admin Boundary & Persistence
 
-- **Status:** Proposed (Phase 0 Architecture Validation; Proposed Defaults for D-01..D-09 Pending Maintainer Sign-Off)
+- **Status:** Proposed (Phase 0 Architecture Validation; Decisions D-01..D-09 Ratified by Maintainer)
 - **Date:** 2026-12-16
 - **Deciders:** Ossyra Architecture & Core Engineering
 - **Supersedes:** None
@@ -27,12 +27,18 @@ Ossyra must clearly separate its 6 configuration domains with deterministic prec
 ### 2.1 Precedence, SSRF Ceilings & Explicit Conflict Rejection (Zero Silent Overrides)
 
 1. **Bootstrap Hard Ceilings Always Win (Reject, Never Silently Clamp):**
-   - Bootstrap defines non-overridable limits (`max_connections`, `max_header_bytes`, `max_body_bytes`, `max_response_header_bytes`, telemetry queue sizes, admin exposure/auth rules, `intelligence.egress = "disabled" | "local_only" | "remote_allowed"` [default `"disabled"`], and SSRF policies).
+   - Bootstrap defines non-overridable limits (`max_connections`, `max_header_bytes`, `max_body_bytes`, `max_response_header_bytes`, telemetry queue sizes, admin exposure/auth rules, `intelligence.egress = "disabled" | "local_only" | "remote_allowed"` [default `"disabled"`; changing requires explicit administrator configuration and restart; `"local_only"` must never transmit application data to external providers], and SSRF policies).
    - **SSRF Upstream Target Policy (Proposed Default D-01):**
-     - **Unconditionally blocked for ALL upstreams (static or dynamic, literal or DNS-resolved):** Ossyra's own Management API bind address/port, Ossyra's own proxy listener bind addresses/ports (when any listener binds to a wildcard/unspecified IP `0.0.0.0` or `::`, self-SSRF validation blocks ALL loopback addresses `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104` and enumerated local host interface IPs on that bound port, and validates every IP returned in multi-record DNS responses before dialing), unspecified (`0.0.0.0/8`, `::/128`), multicast, broadcast, and cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`) unless an explicit Bootstrap override is set.
-     - **Static literal IP upstreams (`ConfigOrigin::StaticFile`):** Explicitly written literal loopback (`127.0.0.1:<port>`, `[::1]:<port>`) and RFC1918/ULA addresses are permitted for standalone self-hosted deployments (subject to the unconditional blocks above).
-     - **Dynamic API literal IP upstreams (`ConfigOrigin::DynamicApi`):** Literal loopback (`127.0.0.0/8`, `::1/128`) is rejected by default unless explicitly enabled via Bootstrap `allow_dynamic_loopback_upstreams = true`.
-     - **DNS-resolved upstreams (Static or Dynamic):** DNS-resolved loopback, link-local/metadata, and private ranges (RFC1918, `fc00::/7`, CGNAT `100.64.0.0/10`, including IPv4-mapped IPv6 `::ffff:0:0/96`) are **blocked at connect time by default** unless per-upstream `allow_private_dns_targets = true` is explicitly configured (and permitted by Bootstrap).
+     - **Unconditionally blocked for ALL upstreams (static or dynamic, literal or DNS-resolved — NEVER overridable by `allow_private_dns_targets` or Bootstrap):**
+       - Ossyra's own Management API bind address/port and Ossyra's own proxy listener bind addresses/ports (when any listener binds to wildcard `0.0.0.0` or `::`, self-SSRF validation blocks ALL loopback addresses `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104` and enumerated local host interface IPs on that bound port);
+       - Cloud metadata endpoint **`169.254.169.254`** (always rejected unconditionally as an upstream target);
+       - Unspecified (`0.0.0.0/8`, `::/128`), multicast (`224.0.0.0/4`, `ff00::/8`), and broadcast (`255.255.255.255/32`) addresses.
+     - **Other link-local destinations (`169.254.0.0/16` excluding `169.254.169.254`, and IPv6 `fe80::/10`):** Blocked by default for both literal and DNS-resolved upstreams; never permitted by `allow_private_dns_targets`. Any link-local exception (strictly excluding `169.254.169.254`) requires an explicit Bootstrap CIDR allowlist opt-in.
+     - **Static literal IP upstreams (`ConfigOrigin::StaticFile`):** Explicitly written literal loopback (`127.0.0.1:<port>`, `[::1]:<port>`) and private ranges (RFC1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`; IPv6 ULA `fc00::/7`; CGNAT `100.64.0.0/10`) are permitted for standalone self-hosted deployments (subject to the unconditional blocks above).
+     - **Dynamic API literal IP upstreams (`ConfigOrigin::DynamicApi`):**
+       - Literal loopback (`127.0.0.0/8`, `::1/128`, `::ffff:127.0.0.0/104`) is blocked by default unless Bootstrap `allow_dynamic_loopback_upstreams = true` is explicitly configured;
+       - Literal RFC1918, IPv6 ULA (`fc00::/7`), and CGNAT (`100.64.0.0/10`) are blocked by default unless explicitly permitted within Bootstrap `allowed_dynamic_private_cidrs` (preventing lateral pivot into internal networks via API compromise).
+     - **DNS-resolved upstreams (Static or Dynamic):** DNS resolution must validate **every** returned address (unwrapping IPv4-mapped IPv6 `::ffff:0:0/96`), pin the validated `SocketAddr` directly to the TCP connection (preventing TOCTOU DNS rebinding), and preserve configured hostname SNI/SAN validation in TLS. By default, DNS-resolved loopback, link-local, metadata, multicast, unspecified, and private ranges (RFC1918, ULA, CGNAT) are blocked. Per-upstream `allow_private_dns_targets = true` permits **only** RFC1918, ULA, and CGNAT destinations within Bootstrap's hard `allowed_private_dns_cidrs` restrictions — and **never** overrides `169.254.169.254`, other link-local, loopback, multicast, unspecified, or self-SSRF protections.
    - Any Domain 2, 3, or 4 value violating a Bootstrap ceiling fails validation explicitly with `ValidationError::ExceedsBootstrapCeiling` (never silently clamped).
 2. **Disjoint Ownership Between Domain 2 (Static) and Domain 3 (Dynamic):**
    - Every `Application`, `Route`, and `Upstream` records `origin: ConfigOrigin` (`StaticFile` or `DynamicApi`). Both `Listener` (Bootstrap + Static) and `TrustedProxy` (Domain 2 Static only, referenced exclusively by `ListenerRuntimePolicy`) forbid `ConfigOrigin::DynamicApi` so listener trust boundaries cannot dangle or mutate outside validated static reloads.
@@ -121,10 +127,11 @@ stateDiagram-v2
 
 ---
 
-## 4. Local Management API & `/metrics` Security Boundary (`ossyra-admin`, Proposed Default D-02)
+## 4. Local Management API & `/metrics` Security Boundary (`ossyra-admin`, Decision D-02)
 
 - **Transport & Exposure Defaults:**
-  - Default on Linux/macOS: Unix Domain Socket (`0600` permissions, peer UID verified via `SO_PEERCRED`) **or** loopback HTTP (`127.0.0.1` / `::1`) with a mandatory auto-generated high-entropy bearer token stored in a `0600` file (zero unauthenticated mode).
+  - **Default (Unix):** Unix Domain Socket (`0600` permissions, peer UID verified via `SO_PEERCRED`).
+  - **Explicit Alternative:** Authenticated loopback HTTP (`127.0.0.1` / `::1`) with a mandatory auto-generated high-entropy bearer token stored in a `0600` file (zero unauthenticated mode).
   - Remote (non-loopback) binding refuses startup unless **both** TLS and strong authentication are explicitly configured.
 - **AuthN / AuthZ & Anti-CSRF / Anti-DNS-Rebinding:**
   - Constant-time bearer token verification (`subtle::ConstantTimeEq`).
@@ -142,7 +149,7 @@ stateDiagram-v2
 - **Single-Writer / Multi-Reader Topology:** 1 dedicated `SqliteWriter` task behind a bounded `mpsc` command channel + 2–4 read-only connections (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`).
 - **No Per-Request Synchronous Writes:** `TelemetryConsumer` micro-batches drained records (flush every `250ms` or `500` records) in a single transaction.
 - **Migrations & Integrity:** Embedded forward-only SHA-256 checksummed SQL migrations tracked in `schema_migrations`; startup refuses mismatched checksums or unknown newer schema versions. `TryFrom<*Row>` re-validates domain invariants and canonical `Sha256Digest` on load.
-- **Audit Hash-Chaining (Proposed Default D-08):** Enable `prev_record_digest` SHA-256 hash-chaining across `AuditRecord` rows from the initial SQLite schema (append-only; zero delete/update API endpoints).
+- **Audit Hash-Chaining & Integrity Limits (Decision D-08):** Enable `prev_record_digest` + `record_digest` SHA-256 hash-chaining across `AuditRecord` rows from the initial SQLite schema alongside an append-only application API (zero delete/update endpoints). **Explicit limitation:** SHA-256 hash-chaining provides tamper-evidence (detecting silent edits or deletions in historical SQLite rows) and is **not** equivalent to tamper-proof or genuinely immutable audit storage; an attacker with local disk write access could truncate or recompute the chain unless anchored via external checkpoints or remote immutable audit storage (evaluated in a later milestone).
 - **Retention & Online Backup:** Per-class TTLs (traffic rollups 14d + 1 GiB cap; events/incidents 90d; audit/policy versions 365d), bounded chunked deletion (`LIMIT 1000`) + `incremental_vacuum`, and online backup via SQLite Backup API / `VACUUM INTO` (`ossyra backup` / `ossyra restore`).
 - **PostgreSQL Evolution:** `ossyra-storage` exposes async repository traits returning `ossyra-domain` types so PostgreSQL can be added later without changing upper crates.
 
@@ -176,5 +183,5 @@ pub trait SecretWriter: Send + Sync {
 
 **Phased Secret Backend Roadmap & Scope Enforcement:**
 - **Mandatory Scope Isolation Across All Schemes:** `SecretReader` implementations must enforce `allowed_scope()` binding at resolution time via Bootstrap-registered per-scope secret directories (`file://` — canonicalizing or opening with `O_NOFOLLOW` to prevent symlink escape outside the registered directory), per-scope environment variable allowlists/prefixes (`env://`, e.g., `OSSYRA_TLS_*`, `OSSYRA_ADMIN_*`, `OSSYRA_PROVIDER_*`), and per-scope credential name allowlists (`systemd-cred://` — rejecting `/` or `\` separators). Any attempt to resolve a `SecretRef` outside the reader's `allowed_scope()` fails closed with `SecretError::ScopeDenied`.
-- **Phase 1–3 (Standalone MVP):** `SecretRef` URI schemes `file://<abs-path>` (enforcing `0600` owner-only permissions on Unix; refuses startup/reload if group/world-readable), `env://<VAR>`, and `systemd-cred://<name>` (`CREDENTIALS_DIRECTORY`). In-memory values wrapped in `ZeroizingSecret` (`zeroize` on drop, `Debug` prints `"[REDACTED]"`, `Serialize` intentionally omitted).
+- **Phase 1–3 (Standalone MVP):** `SecretRef` URI schemes `systemd-cred://<name>` (`CREDENTIALS_DIRECTORY`, **preferred for systemd deployments**), `file://<abs-path>` (enforcing `0600` owner-only permissions on Unix; refuses startup/reload if group/world-readable), and `env://<VAR>`. In-memory values wrapped in `ZeroizingSecret` (`zeroize` on drop, `Debug` prints `"[REDACTED]"`, `Serialize` intentionally omitted). Secrets are never persisted in normal configuration records or audit logs.
 - **Phase 6+ (Provider API Keys):** Add OS keyring (`Secret Service` / macOS Keychain) and optional encrypted local vault implementations behind the exact same scoped `SecretReader` / `SecretWriter` traits without changing domain or control-plane code.

@@ -246,7 +246,7 @@ pub struct Upstream {
     pub provenance: Provenance,
 }
 ```
-- **Invariants:** Non-empty `targets`; positive weights (`>= 1`); explicit allowlisted targets only (unconditionally rejects Ossyra's own proxy/admin bind addresses and cloud metadata `169.254.169.254` unless bootstrap override); `tls_server_name` required for HTTPS targets specified by literal IP; pool runtime identity includes `(UpstreamId, target_tls_ssrf_config_digest)`.
+- **Invariants:** Non-empty `targets`; positive weights (`>= 1`); explicit allowlisted targets only (unconditionally rejects Ossyra's own proxy/admin bind addresses, `169.254.169.254`, multicast, broadcast, and unspecified addresses — never overridable by `allow_private_dns_targets` or Bootstrap; other link-local `169.254.0.0/16` excl. `.254` and `fe80::/10` blocked by default; `allow_private_dns_targets` permits only RFC1918/ULA/CGNAT within Bootstrap restrictions); `tls_server_name` required for HTTPS targets specified by literal IP; pool runtime identity includes `(UpstreamId, target_tls_ssrf_config_digest)`.
 
 ### 4. `Listener`
 Split cleanly into restart-required Bootstrap socket config and hot-reloadable runtime policy.
