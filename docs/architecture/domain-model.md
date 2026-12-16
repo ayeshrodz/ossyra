@@ -92,7 +92,7 @@ pub enum HardEnforcementActionSpec {
         max_tracked_keys: u32,
         overflow_policy: RateLimitOverflowPolicy,
     },
-    TemporaryRestriction { duration_secs: u64, reason_code: String },
+    TemporaryRestriction { duration_secs: u64, reason_code: String, pinned_emergency: bool },
     RerouteToPool { target_upstream_id: UpstreamId }, // Must reference an allowlisted UpstreamId
 }
 
