@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo workspace presence
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.workspace.outputs.exists == 'true'
+        with:
+          components: rustfmt
+      - name: Check formatting
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+      - name: Skip notice (pre-workspace)
+        if: steps.workspace.outputs.exists != 'true'
+        run: echo "No Cargo.toml yet; Rust formatting check will enforce automatically once workspace is initialized."
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo workspace presence
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.workspace.outputs.exists == 'true'
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.workspace.outputs.exists == 'true'
+      - name: Run Clippy
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Skip notice (pre-workspace)
+        if: steps.workspace.outputs.exists != 'true'
+        run: echo "No Cargo.toml yet; Clippy check will enforce automatically once workspace is initialized."
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo workspace presence
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.workspace.outputs.exists == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.workspace.outputs.exists == 'true'
+      - name: Run unit and integration tests
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo test --workspace --lib --tests --locked
+      - name: Skip notice (pre-workspace)
+        if: steps.workspace.outputs.exists != 'true'
+        run: echo "No Cargo.toml yet; test suite will enforce automatically once workspace is initialized."
+
+  doc-test:
+    name: doc-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo workspace presence
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.workspace.outputs.exists == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.workspace.outputs.exists == 'true'
+      - name: Run documentation tests
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo test --workspace --doc --locked
+      - name: Skip notice (pre-workspace)
+        if: steps.workspace.outputs.exists != 'true'
+        run: echo "No Cargo.toml yet; doc-tests will enforce automatically once workspace is initialized."
+
+  build-release:
+    name: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo workspace presence
+        id: workspace
+        run: |
+          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.workspace.outputs.exists == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.workspace.outputs.exists == 'true'
+      - name: Build release targets
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo build --workspace --release --locked
+      - name: Skip notice (pre-workspace)
+        if: steps.workspace.outputs.exists != 'true'
+        run: echo "No Cargo.toml yet; release build check will enforce automatically once workspace is initialized."
+
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Cargo.lock presence
+        id: lockfile
+        run: |
+          if [ -f Cargo.lock ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Run cargo-audit
+        if: steps.lockfile.outputs.exists == 'true'
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Skip notice (pre-lockfile)
+        if: steps.lockfile.outputs.exists != 'true'
+        run: echo "No Cargo.lock yet; RustSec advisory check will enforce automatically once dependencies are locked."
