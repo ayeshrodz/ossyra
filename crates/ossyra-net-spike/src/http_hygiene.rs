@@ -38,6 +38,27 @@ const UNTRUSTED_FORWARDED_HEADERS: &[&str] = &[
     "x-forwarded-host",
 ];
 
+/// Header names forbidden in HTTP/1.1 chunked trailers (RFC 9110 §6.5.1 + proxy/routing/auth headers).
+const FORBIDDEN_TRAILER_HEADERS: &[&str] = &[
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "upgrade",
+    "te",
+    "trailer",
+    "authorization",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+];
+
 /// Validated body framing determined from a raw HTTP/1.1 request head.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawH1Framing {
@@ -127,10 +148,16 @@ pub fn validate_and_sanitize_request<B>(
     Ok(())
 }
 
-/// Scans a raw HTTP/1.1 head buffer (possibly incomplete) for fail-fast syntax violations:
-/// leading `\r`/`\n`, bare `\n`, lone `\r`, NUL, and non-HTAB control bytes.
-pub fn scan_h1_head_prefix(buf: &[u8]) -> Result<(), HygieneError> {
-    if let Some(&first) = buf.first()
+/// Scans newly appended bytes of a raw HTTP/1.1 head or trailer buffer in O(N) using
+/// `scanned_pos`, rejecting bare `\n`, lone `\r`, `\0`, non-HTAB CTLs, and (optionally)
+/// leading `\r`/`\n`.
+pub fn scan_h1_bytes_incremental(
+    buf: &[u8],
+    scanned_pos: &mut usize,
+    reject_leading_crlf: bool,
+) -> Result<(), HygieneError> {
+    if reject_leading_crlf
+        && let Some(&first) = buf.first()
         && (first == b'\r' || first == b'\n')
     {
         return Err(HygieneError::BadRequest(
@@ -138,26 +165,96 @@ pub fn scan_h1_head_prefix(buf: &[u8]) -> Result<(), HygieneError> {
         ));
     }
 
-    for (idx, &b) in buf.iter().enumerate() {
-        match b {
+    // Re-check one byte before `scanned_pos` so a `\r` split across two reads is verified
+    // against the newly arrived next byte.
+    let start = (*scanned_pos).saturating_sub(1);
+    for idx in start..buf.len() {
+        match buf[idx] {
             b'\n' => {
                 if idx == 0 || buf[idx - 1] != b'\r' {
-                    return Err(HygieneError::BadRequest("bare LF in HTTP/1.1 request head"));
+                    return Err(HygieneError::BadRequest("bare LF in HTTP/1.1 framing"));
                 }
             }
             b'\r' => {
                 if let Some(&next) = buf.get(idx + 1)
                     && next != b'\n'
                 {
-                    return Err(HygieneError::BadRequest("lone CR in HTTP/1.1 request head"));
+                    return Err(HygieneError::BadRequest("lone CR in HTTP/1.1 framing"));
                 }
             }
             0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F => {
                 return Err(HygieneError::BadRequest(
-                    "control character in HTTP/1.1 request head",
+                    "control character in HTTP/1.1 framing",
                 ));
             }
             _ => {}
+        }
+    }
+
+    *scanned_pos = buf.len();
+    Ok(())
+}
+
+/// Scans a raw HTTP/1.1 head buffer (possibly incomplete) for fail-fast syntax violations:
+/// leading `\r`/`\n`, bare `\n`, lone `\r`, NUL, and non-HTAB control bytes.
+pub fn scan_h1_head_prefix(buf: &[u8]) -> Result<(), HygieneError> {
+    let mut pos = 0;
+    scan_h1_bytes_incremental(buf, &mut pos, true)
+}
+
+/// Validates a complete HTTP/1.1 chunked trailer block (either `\r\n` when empty, or
+/// `<trailers>\r\n\r\n`) against syntax, `HeaderLimits`, and forbidden trailer names.
+pub fn validate_raw_h1_trailers(trailers: &[u8], limits: HeaderLimits) -> Result<(), HygieneError> {
+    if trailers == b"\r\n" {
+        return Ok(());
+    }
+
+    let mut pos = 0;
+    scan_h1_bytes_incremental(trailers, &mut pos, true)?;
+
+    let trimmed = trailers
+        .strip_suffix(b"\r\n\r\n")
+        .ok_or(HygieneError::BadRequest("unterminated chunked trailers"))?;
+    let text = std::str::from_utf8(trimmed)
+        .map_err(|_| HygieneError::BadRequest("non-UTF8 bytes in chunked trailers"))?;
+
+    let mut count = 0usize;
+    let mut total_bytes = 0usize;
+    for line in text.split("\r\n") {
+        if line.is_empty() {
+            return Err(HygieneError::BadRequest(
+                "unexpected empty line in chunked trailers",
+            ));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(HygieneError::BadRequest("obs-fold in chunked trailers"));
+        }
+        let (name, raw_val) = line
+            .split_once(':')
+            .ok_or(HygieneError::BadRequest("malformed chunked trailer line"))?;
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err(HygieneError::BadRequest("invalid chunked trailer name"));
+        }
+        if FORBIDDEN_TRAILER_HEADERS
+            .iter()
+            .any(|&f| f.eq_ignore_ascii_case(name))
+        {
+            return Err(HygieneError::BadRequest("forbidden chunked trailer header"));
+        }
+
+        count += 1;
+        if count > limits.max_header_count {
+            return Err(HygieneError::HeadersTooLarge("too many chunked trailers"));
+        }
+        let raw_entry_len = name.len().saturating_add(raw_val.len());
+        if raw_entry_len > limits.max_single_header_bytes {
+            return Err(HygieneError::HeadersTooLarge("chunked trailer too large"));
+        }
+        total_bytes = total_bytes.saturating_add(raw_entry_len);
+        if total_bytes > limits.max_total_header_bytes {
+            return Err(HygieneError::HeadersTooLarge(
+                "total chunked trailers too large",
+            ));
         }
     }
 
@@ -229,7 +326,8 @@ pub fn validate_raw_h1_head(
             return Err(HygieneError::HeadersTooLarge("total headers too large"));
         }
 
-        let val = raw_val.trim();
+        // RFC 9110 OWS is strictly ASCII SP and HTAB.
+        let val = raw_val.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("content-length") {
             cl_count += 1;
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {

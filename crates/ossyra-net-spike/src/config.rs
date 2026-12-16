@@ -64,6 +64,7 @@ pub struct ProxyConfig {
     pub header_limits: HeaderLimits,
     pub tls_handshake_timeout: Duration,
     pub h1_head_read_timeout: Duration,
+    pub h2_max_concurrent_streams: u32,
 }
 
 impl ProxyConfig {
@@ -76,6 +77,7 @@ impl ProxyConfig {
             header_limits: HeaderLimits::default(),
             tls_handshake_timeout: Duration::from_secs(5),
             h1_head_read_timeout: Duration::from_secs(5),
+            h2_max_concurrent_streams: 128,
         }
     }
 }

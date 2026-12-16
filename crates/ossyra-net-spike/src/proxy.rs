@@ -25,8 +25,8 @@ use tracing::warn;
 
 use crate::config::{HeaderLimits, ListenerMode, ProxyConfig};
 use crate::http_hygiene::{
-    RawH1Framing, sanitize_response_headers, scan_h1_head_prefix, validate_and_sanitize_request,
-    validate_raw_h1_head,
+    RawH1Framing, sanitize_response_headers, scan_h1_bytes_incremental,
+    validate_and_sanitize_request, validate_raw_h1_head, validate_raw_h1_trailers,
 };
 use crate::transport::{BoxBody, HyperUpstreamTransport, UpstreamTransport};
 
@@ -94,25 +94,20 @@ impl SpikeProxy {
                         let limits = config.header_limits;
                         let tls_timeout = config.tls_handshake_timeout;
                         let head_timeout = config.h1_head_read_timeout;
+                        let h2_max_streams = config.h2_max_concurrent_streams;
                         let is_tls = mode.is_tls();
                         let conn_transport = Arc::clone(&transport);
                         let conn_cancel = accept_cancel.clone();
                         accept_tracker.spawn(async move {
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let t = Arc::clone(&conn_transport);
-                                async move {
-                                    Ok::<_, Infallible>(
-                                        handle_request(req, is_tls, peer.ip(), limits, t).await,
-                                    )
-                                }
-                            });
                             match mode {
                                 ListenerMode::PlaintextHttp1 => {
                                     serve_strict_h1(
                                         stream,
                                         limits,
                                         head_timeout,
-                                        svc,
+                                        is_tls,
+                                        peer.ip(),
+                                        conn_transport,
                                         conn_cancel,
                                     )
                                     .await;
@@ -131,8 +126,30 @@ impl SpikeProxy {
                                     if tls_stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]) {
                                         // Strictly serve HTTP/2 when ALPN negotiates `h2`; never fall back to HTTP/1.1.
                                         let io = TokioIo::new(tls_stream);
-                                        let conn = http2::Builder::new(TokioExecutor::new())
-                                            .serve_connection(io, svc);
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let t = Arc::clone(&conn_transport);
+                                            async move {
+                                                Ok::<_, Infallible>(
+                                                    handle_request(
+                                                        req,
+                                                        is_tls,
+                                                        peer.ip(),
+                                                        limits,
+                                                        t,
+                                                        None,
+                                                    )
+                                                    .await,
+                                                )
+                                            }
+                                        });
+                                        let mut h2_builder =
+                                            http2::Builder::new(TokioExecutor::new());
+                                        h2_builder.max_concurrent_streams(h2_max_streams);
+                                        h2_builder.max_header_list_size(
+                                            u32::try_from(limits.max_total_header_bytes)
+                                                .unwrap_or(u32::MAX),
+                                        );
+                                        let conn = h2_builder.serve_connection(io, svc);
                                         tokio::select! {
                                             _ = conn => {}
                                             () = conn_cancel.cancelled() => {}
@@ -142,7 +159,9 @@ impl SpikeProxy {
                                             tls_stream,
                                             limits,
                                             head_timeout,
-                                            svc,
+                                            is_tls,
+                                            peer.ip(),
+                                            conn_transport,
                                             conn_cancel,
                                         )
                                         .await;
@@ -169,6 +188,7 @@ async fn handle_request<T: UpstreamTransport>(
     peer_ip: IpAddr,
     limits: HeaderLimits,
     transport: Arc<T>,
+    h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
 ) -> Response<BoxBody> {
     let downstream_version = req.version();
 
@@ -179,10 +199,20 @@ async fn handle_request<T: UpstreamTransport>(
     let boxed_req = req.map(BodyExt::boxed_unsync);
     match transport.send(boxed_req).await {
         Ok(mut resp) => {
+            if let Some(ref rej) = h1_rejected
+                && let Some(client_status) = rej.lock().expect("rejected lock").take()
+            {
+                return reject_response(client_status, downstream_version);
+            }
             sanitize_response_headers(resp.headers_mut(), downstream_version);
             resp
         }
         Err(err) => {
+            if let Some(ref rej) = h1_rejected
+                && let Some(client_status) = rej.lock().expect("rejected lock").take()
+            {
+                return reject_response(client_status, downstream_version);
+            }
             warn!(error = %err, "upstream request failed");
             reject_response(StatusCode::BAD_GATEWAY, downstream_version)
         }
@@ -203,15 +233,17 @@ fn reject_response(status: StatusCode, downstream_version: Version) -> Response<
         .expect("valid rejection response")
 }
 
-async fn serve_strict_h1<IO, S>(
+async fn serve_strict_h1<IO, T>(
     stream: IO,
     limits: HeaderLimits,
     head_timeout: Duration,
-    svc: S,
+    is_tls: bool,
+    peer_ip: IpAddr,
+    transport: Arc<T>,
     cancel: CancellationToken,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    S: hyper::service::HttpService<Incoming, ResBody = BoxBody, Error = Infallible> + 'static,
+    T: UpstreamTransport,
 {
     let (read_half, write_half) = tokio::io::split(stream);
     let shared_writer = Arc::new(tokio::sync::Mutex::new(write_half));
@@ -225,6 +257,15 @@ async fn serve_strict_h1<IO, S>(
         Arc::clone(&rejected),
     );
     let io = TokioIo::new(strict_io);
+
+    let svc_rejected = Arc::clone(&rejected);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let t = Arc::clone(&transport);
+        let r = Arc::clone(&svc_rejected);
+        async move {
+            Ok::<_, Infallible>(handle_request(req, is_tls, peer_ip, limits, t, Some(r)).await)
+        }
+    });
 
     let max_buf = limits
         .max_total_header_bytes
@@ -272,6 +313,7 @@ struct StrictH1Io<IO> {
 enum H1State {
     ReadingHead {
         buf: Vec<u8>,
+        scanned_pos: usize,
         head_end: Option<usize>,
         emit_pos: usize,
         framing: RawH1Framing,
@@ -284,9 +326,11 @@ enum H1State {
     },
     ChunkedSizeLine {
         buf: Vec<u8>,
+        scanned_pos: usize,
         line_end: Option<usize>,
         emit_pos: usize,
         chunk_size: u64,
+        deadline: Option<Pin<Box<Sleep>>>,
     },
     ChunkedData {
         rem: u64,
@@ -297,8 +341,10 @@ enum H1State {
     },
     ChunkedTrailers {
         buf: Vec<u8>,
+        scanned_pos: usize,
         end_pos: Option<usize>,
         emit_pos: usize,
+        deadline: Option<Pin<Box<Sleep>>>,
     },
     Failed,
 }
@@ -321,6 +367,7 @@ impl<IO> StrictH1Io<IO> {
             rejected,
             state: H1State::ReadingHead {
                 buf: Vec::new(),
+                scanned_pos: 0,
                 head_end: None,
                 emit_pos: 0,
                 framing: RawH1Framing::None,
@@ -341,6 +388,7 @@ impl<IO> StrictH1Io<IO> {
     fn enter_reading_head(&mut self, leftover: Vec<u8>) {
         self.state = H1State::ReadingHead {
             buf: leftover,
+            scanned_pos: 0,
             head_end: None,
             emit_pos: 0,
             framing: RawH1Framing::None,
@@ -360,6 +408,13 @@ fn take_tail(mut vec: Vec<u8>, from: usize) -> Vec<u8> {
 fn parse_chunk_size_line(line: &[u8]) -> Result<u64, ()> {
     let trimmed = line.strip_suffix(b"\r\n").ok_or(())?;
     if trimmed.is_empty() {
+        return Err(());
+    }
+    // Reject bare LF, lone CR, NUL, and non-HTAB CTLs anywhere in the line including extensions.
+    if trimmed
+        .iter()
+        .any(|&b| matches!(b, 0x00..=0x08 | 0x0A..=0x1F | 0x7F))
+    {
         return Err(());
     }
     let size_part = trimmed.split(|&b| b == b';').next().unwrap_or(b"");
@@ -388,6 +443,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                 }
                 H1State::ReadingHead {
                     buf,
+                    scanned_pos,
                     head_end,
                     emit_pos,
                     framing,
@@ -415,9 +471,11 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                                 RawH1Framing::Chunked => {
                                     this.state = H1State::ChunkedSizeLine {
                                         buf: leftover,
+                                        scanned_pos: 0,
                                         line_end: None,
                                         emit_pos: 0,
                                         chunk_size: 0,
+                                        deadline: None,
                                     };
                                 }
                             }
@@ -425,13 +483,19 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                         return Poll::Ready(Ok(()));
                     }
 
-                    // Validate already-buffered bytes (e.g., pipelined Request #2) before reading more.
+                    // Locate `\r\n\r\n` BEFORE scanning so request body bytes arriving in the same
+                    // TCP segment are never scanned as HTTP header bytes.
                     if !buf.is_empty() {
-                        if let Err(err) = scan_h1_head_prefix(buf) {
-                            return Poll::Ready(Err(this.fail(err.status_code())));
+                        if buf[0] == b'\r' || buf[0] == b'\n' {
+                            return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
                         }
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             let end = pos + 4;
+                            if end > this.max_head_buf {
+                                return Poll::Ready(Err(
+                                    this.fail(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                                ));
+                            }
                             match validate_raw_h1_head(&buf[..end], this.limits) {
                                 Ok(f) => {
                                     *head_end = Some(end);
@@ -444,6 +508,9 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                                 }
                             }
                         }
+                        if let Err(err) = scan_h1_bytes_incremental(buf, scanned_pos, true) {
+                            return Poll::Ready(Err(this.fail(err.status_code())));
+                        }
                         if buf.len() > this.max_head_buf {
                             return Poll::Ready(Err(
                                 this.fail(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
@@ -455,17 +522,13 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                     let mut tmp_buf = ReadBuf::new(&mut tmp);
                     match Pin::new(&mut this.reader).poll_read(cx, &mut tmp_buf) {
                         Poll::Pending => {
-                            if !buf.is_empty() {
-                                let sleep = deadline.get_or_insert_with(|| {
-                                    Box::pin(tokio::time::sleep_until(
-                                        Instant::now() + this.head_timeout,
-                                    ))
-                                });
-                                if sleep.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(
-                                        Err(this.fail(StatusCode::REQUEST_TIMEOUT)),
-                                    );
-                                }
+                            let sleep = deadline.get_or_insert_with(|| {
+                                Box::pin(tokio::time::sleep_until(
+                                    Instant::now() + this.head_timeout,
+                                ))
+                            });
+                            if sleep.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Err(this.fail(StatusCode::REQUEST_TIMEOUT)));
                             }
                             return Poll::Pending;
                         }
@@ -530,9 +593,11 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                 }
                 H1State::ChunkedSizeLine {
                     buf,
+                    scanned_pos,
                     line_end,
                     emit_pos,
                     chunk_size,
+                    deadline,
                 } => {
                     if let Some(end) = *line_end {
                         let avail = &buf[*emit_pos..end];
@@ -545,8 +610,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                             if sz == 0 {
                                 this.state = H1State::ChunkedTrailers {
                                     buf: leftover,
+                                    scanned_pos: 0,
                                     end_pos: None,
                                     emit_pos: 0,
+                                    deadline: None,
                                 };
                             } else {
                                 this.state = H1State::ChunkedData {
@@ -563,10 +630,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
 
                     if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
                         let end = pos + 2;
+                        if end > 1024 {
+                            return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
+                        }
                         match parse_chunk_size_line(&buf[..end]) {
                             Ok(sz) => {
                                 *line_end = Some(end);
                                 *chunk_size = sz;
+                                *deadline = None;
                                 continue;
                             }
                             Err(()) => {
@@ -574,14 +645,29 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                             }
                         }
                     }
-                    if buf.contains(&b'\n') || buf.len() > 1024 {
-                        return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
+                    if !buf.is_empty() {
+                        if let Err(err) = scan_h1_bytes_incremental(buf, scanned_pos, true) {
+                            return Poll::Ready(Err(this.fail(err.status_code())));
+                        }
+                        if buf.len() > 1024 {
+                            return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
+                        }
                     }
 
                     let mut tmp = [0u8; 512];
                     let mut tmp_buf = ReadBuf::new(&mut tmp);
                     match Pin::new(&mut this.reader).poll_read(cx, &mut tmp_buf) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            let sleep = deadline.get_or_insert_with(|| {
+                                Box::pin(tokio::time::sleep_until(
+                                    Instant::now() + this.head_timeout,
+                                ))
+                            });
+                            if sleep.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Err(this.fail(StatusCode::REQUEST_TIMEOUT)));
+                            }
+                            return Poll::Pending;
+                        }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             let n = tmp_buf.filled().len();
@@ -648,9 +734,11 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                                 let leftover = take_tail(std::mem::take(buffered), *offset);
                                 this.state = H1State::ChunkedSizeLine {
                                     buf: leftover,
+                                    scanned_pos: 0,
                                     line_end: None,
                                     emit_pos: 0,
                                     chunk_size: 0,
+                                    deadline: None,
                                 };
                             }
                             return Poll::Ready(Ok(()));
@@ -678,9 +766,11 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                                     }
                                     this.state = H1State::ChunkedSizeLine {
                                         buf: Vec::new(),
+                                        scanned_pos: 0,
                                         line_end: None,
                                         emit_pos: 0,
                                         chunk_size: 0,
+                                        deadline: None,
                                     };
                                 }
                                 return Poll::Ready(Ok(()));
@@ -690,8 +780,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                 }
                 H1State::ChunkedTrailers {
                     buf,
+                    scanned_pos,
                     end_pos,
                     emit_pos,
+                    deadline,
                 } => {
                     if let Some(end) = *end_pos {
                         let avail = &buf[*emit_pos..end];
@@ -707,22 +799,55 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
 
                     if buf.starts_with(b"\r\n") {
                         *end_pos = Some(2);
+                        *deadline = None;
                         continue;
                     }
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        *end_pos = Some(pos + 4);
-                        continue;
+                        let end = pos + 4;
+                        if end > this.max_head_buf {
+                            return Poll::Ready(Err(
+                                this.fail(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                            ));
+                        }
+                        match validate_raw_h1_trailers(&buf[..end], this.limits) {
+                            Ok(()) => {
+                                *end_pos = Some(end);
+                                *deadline = None;
+                                continue;
+                            }
+                            Err(err) => {
+                                return Poll::Ready(Err(this.fail(err.status_code())));
+                            }
+                        }
                     }
-                    if buf.len() > this.max_head_buf {
-                        return Poll::Ready(Err(
-                            this.fail(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
-                        ));
+                    if !buf.is_empty() {
+                        let reject_leading = buf.len() >= 2;
+                        if let Err(err) =
+                            scan_h1_bytes_incremental(buf, scanned_pos, reject_leading)
+                        {
+                            return Poll::Ready(Err(this.fail(err.status_code())));
+                        }
+                        if buf.len() > this.max_head_buf {
+                            return Poll::Ready(Err(
+                                this.fail(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                            ));
+                        }
                     }
 
                     let mut tmp = [0u8; 512];
                     let mut tmp_buf = ReadBuf::new(&mut tmp);
                     match Pin::new(&mut this.reader).poll_read(cx, &mut tmp_buf) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            let sleep = deadline.get_or_insert_with(|| {
+                                Box::pin(tokio::time::sleep_until(
+                                    Instant::now() + this.head_timeout,
+                                ))
+                            });
+                            if sleep.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Err(this.fail(StatusCode::REQUEST_TIMEOUT)));
+                            }
+                            return Poll::Pending;
+                        }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             let n = tmp_buf.filled().len();
@@ -738,6 +863,8 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
     }
 }
 
+// Single-owner sequencing invariant: `serve_strict_h1` only locks `shared_writer` AFTER
+// `conn` completes, so `try_lock()` here is never contended during active HTTP/1.1 serving.
 impl<IO: AsyncWrite + Unpin> AsyncWrite for StrictH1Io<IO> {
     fn poll_write(
         self: Pin<&mut Self>,

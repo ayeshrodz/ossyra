@@ -616,13 +616,21 @@ async fn s1_keep_alive_and_chunked_succeed_and_smuggled_second_request_is_reject
         s.write_all(b"GET /ok HTTP/1.1\r\nHost: ka.ossyra.test\r\n\r\n")
             .await
             .expect("write req1");
-        let mut resp1 = [0u8; 512];
-        let n1 = tokio::time::timeout(READ_TIMEOUT, s.read(&mut resp1))
-            .await
-            .expect("req1 timeout")
-            .expect("req1 read");
+        let mut resp1 = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            if resp1.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            let n1 = tokio::time::timeout(READ_TIMEOUT, s.read(&mut tmp))
+                .await
+                .expect("req1 timeout")
+                .expect("req1 read");
+            assert!(n1 > 0, "unexpected EOF reading Request #1 response");
+            resp1.extend_from_slice(&tmp[..n1]);
+        }
         assert!(
-            String::from_utf8_lossy(&resp1[..n1]).contains("HTTP/1.1 200 OK"),
+            String::from_utf8_lossy(&resp1).contains("HTTP/1.1 200 OK"),
             "case '{label}' expected 200 OK on Request #1"
         );
 
@@ -911,6 +919,205 @@ async fn s1_h2_tls_to_h2_tls_uses_pinned_socket_addr_with_wildcard_san_offline()
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sha256_bytes(&body), sha256_bytes(&payload));
     assert_eq!(upstream.captured_requests().len(), 1);
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_h1_post_multiline_and_binary_body_in_same_segment_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    let binary_multiline: &[u8] = b"line1\nline2\r\x00\x01\x7fend\n";
+    let expected_sha = sha256_bytes(binary_multiline);
+
+    // 1. Standalone Content-Length POST in a single TCP write.
+    let mut cl_wire = format!(
+        "POST /bin-cl HTTP/1.1\r\nHost: bin.ossyra.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        binary_multiline.len()
+    )
+    .into_bytes();
+    cl_wire.extend_from_slice(binary_multiline);
+    let cl_resp = RawHttpClient::send_tcp(proxy.addr(), &cl_wire, READ_TIMEOUT)
+        .await
+        .expect("cl post");
+    assert_eq!(cl_resp.status_code, Some(200));
+    assert_eq!(sha256_bytes(&cl_resp.body), expected_sha);
+
+    // 2. Standalone Transfer-Encoding: chunked POST in a single TCP write.
+    let mut chunk_wire = b"POST /bin-chunk HTTP/1.1\r\nHost: bin.ossyra.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    chunk_wire.extend_from_slice(format!("{:x}\r\n", binary_multiline.len()).as_bytes());
+    chunk_wire.extend_from_slice(binary_multiline);
+    chunk_wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    let chunk_resp = RawHttpClient::send_tcp(proxy.addr(), &chunk_wire, READ_TIMEOUT)
+        .await
+        .expect("chunked post");
+    assert_eq!(chunk_resp.status_code, Some(200));
+    assert_eq!(sha256_bytes(&chunk_resp.body), expected_sha);
+
+    // 3. Pipelined Request #1 + Request #2 (binary/multiline POST) in a single TCP write.
+    let mut pipe_wire = b"GET /first HTTP/1.1\r\nHost: bin.ossyra.test\r\n\r\n".to_vec();
+    pipe_wire.extend_from_slice(
+        format!(
+            "POST /pipe-bin HTTP/1.1\r\nHost: bin.ossyra.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            binary_multiline.len()
+        )
+        .as_bytes(),
+    );
+    pipe_wire.extend_from_slice(binary_multiline);
+
+    let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
+    s.write_all(&pipe_wire).await.expect("write pipelined");
+    let mut out = Vec::new();
+    tokio::time::timeout(READ_TIMEOUT, s.read_to_end(&mut out))
+        .await
+        .expect("timeout")
+        .expect("read");
+    let out_str = String::from_utf8_lossy(&out);
+    assert_eq!(
+        out_str.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OK responses for pipelined binary POST, got: {out_str:?}"
+    );
+
+    let captured = upstream.captured_requests();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0].body_sha256, expected_sha);
+    assert_eq!(captured[1].body_sha256, expected_sha);
+    assert_eq!(captured[3].body_sha256, expected_sha);
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_rejects_malformed_chunk_extensions_and_forbidden_or_bare_lf_trailers() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    // (a) Chunk extensions containing bare LF or NUL -> 400, 0 upstream hits.
+    let bad_ext_cases: &[(&str, &[u8])] = &[
+        (
+            "chunk ext with bare LF",
+            b"POST /ext-lf HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\nfoo\r\nhello\r\n0\r\n\r\n",
+        ),
+        (
+            "chunk ext with NUL",
+            b"POST /ext-nul HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\0foo\r\nhello\r\n0\r\n\r\n",
+        ),
+        (
+            "chunk ext with lone CR",
+            b"POST /ext-cr HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\rfoo\r\nhello\r\n0\r\n\r\n",
+        ),
+    ];
+
+    for (label, wire) in bad_ext_cases {
+        let resp = RawHttpClient::send_tcp(proxy.addr(), wire, Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|e| panic!("case '{label}' io error: {e}"));
+        assert_eq!(
+            resp.status_code,
+            Some(400),
+            "case '{label}' expected 400, got {:?} (raw: {:?})",
+            resp.status_code,
+            String::from_utf8_lossy(&resp.raw)
+        );
+        assert!(resp.closed_by_peer, "case '{label}' must close connection");
+    }
+
+    // (b) Bare-LF trailer pipelined with Request #2 -> 400 + close, 0 smuggled upstream hits.
+    let bare_lf_trailer = b"POST /tr-lf HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: a\n\nGET /smug HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let resp = RawHttpClient::send_tcp(proxy.addr(), bare_lf_trailer, Duration::from_millis(500))
+        .await
+        .expect("bare lf trailer exchange");
+    assert_eq!(
+        resp.status_code,
+        Some(400),
+        "bare-LF trailer must return 400, got: {:?}",
+        String::from_utf8_lossy(&resp.raw)
+    );
+    assert!(resp.closed_by_peer);
+
+    // (c) Forbidden trailer names (`X-Forwarded-For`, `Content-Length`) -> 400 + close.
+    for (label, wire) in [
+        (
+            "trailer X-Forwarded-For",
+            &b"POST /tr-xff HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Forwarded-For: 9.9.9.9\r\n\r\n"[..],
+        ),
+        (
+            "trailer Content-Length",
+            &b"POST /tr-cl HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n"[..],
+        ),
+    ] {
+        let r = RawHttpClient::send_tcp(proxy.addr(), wire, Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|e| panic!("case '{label}' io error: {e}"));
+        assert_eq!(
+            r.status_code,
+            Some(400),
+            "case '{label}' expected 400, got {:?} (raw: {:?})",
+            r.status_code,
+            String::from_utf8_lossy(&r.raw)
+        );
+        assert!(r.closed_by_peer, "case '{label}' must close connection");
+    }
+
+    assert!(
+        upstream
+            .captured_requests()
+            .iter()
+            .all(|r| r.uri != "/smug"),
+        "smuggled Request #2 after bare-LF trailer must never reach upstream"
+    );
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_idle_0_byte_h1_connection_times_out_with_408() {
+    use tokio::io::AsyncReadExt;
+
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let mut cfg = ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    );
+    cfg.h1_head_read_timeout = Duration::from_millis(100);
+    let proxy = SpikeProxy::start(cfg).await.expect("start proxy");
+
+    let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_millis(800), s.read_to_end(&mut out))
+        .await
+        .expect("0-byte idle connection must time out instead of hanging")
+        .expect("read");
+
+    let out_str = String::from_utf8_lossy(&out);
+    assert!(
+        out_str.contains("HTTP/1.1 408"),
+        "expected 408 Request Timeout on 0-byte idle connection, got: {out_str:?}"
+    );
+    assert!(upstream.captured_requests().is_empty());
 
     proxy.shutdown().await;
     upstream.shutdown().await;
