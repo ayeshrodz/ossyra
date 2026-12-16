@@ -79,13 +79,32 @@ impl RawHttpClient {
         let mut closed_by_peer = false;
 
         loop {
+            if response_framing_complete(&raw) {
+                // If response has `Connection: close`, wait briefly for peer FIN so tests
+                // asserting `closed_by_peer` observe the close without stalling on keep-alive.
+                if response_expects_close(&raw) {
+                    match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
+                        Ok(Ok(0)) => closed_by_peer = true,
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                            closed_by_peer = true;
+                        }
+                        _ => {}
+                    }
+                }
+                break;
+            }
             match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
                 Ok(Ok(0)) => {
                     closed_by_peer = true;
                     break;
                 }
                 Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
                     closed_by_peer = true;
                     break;
                 }
@@ -96,6 +115,52 @@ impl RawHttpClient {
 
         Ok(parse_raw_response(raw, closed_by_peer))
     }
+}
+
+fn response_expects_close(raw: &[u8]) -> bool {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..pos]);
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
+fn response_framing_complete(raw: &[u8]) -> bool {
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..pos]);
+    let body = &raw[pos + 4..];
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let name = k.trim();
+            let val = v.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && val.eq_ignore_ascii_case("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    if let Some(len) = content_length {
+        return body.len() >= len;
+    }
+    if is_chunked {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    false
 }
 
 fn parse_raw_response(raw: Vec<u8>, closed_by_peer: bool) -> RawHttpResponse {

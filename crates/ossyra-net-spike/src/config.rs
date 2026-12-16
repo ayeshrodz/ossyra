@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use rustls::{ClientConfig, ServerConfig};
@@ -46,7 +47,8 @@ impl ListenerMode {
 pub enum UpstreamTarget {
     /// Plaintext HTTP/1.1 upstream at a loopback or resolved socket address.
     Http1(SocketAddr),
-    /// HTTPS upstream supporting ALPN (`h2` / `http/1.1`) with explicit SNI server name.
+    /// HTTPS upstream supporting ALPN (`h2` / `http/1.1`) dialing `addr` directly while
+    /// verifying TLS SNI/SAN against `server_name`.
     HttpsAlpn {
         addr: SocketAddr,
         server_name: String,
@@ -60,16 +62,20 @@ pub struct ProxyConfig {
     pub listener: ListenerMode,
     pub upstream: UpstreamTarget,
     pub header_limits: HeaderLimits,
+    pub tls_handshake_timeout: Duration,
+    pub h1_head_read_timeout: Duration,
 }
 
 impl ProxyConfig {
-    /// Creates a proxy configuration with default header limits.
+    /// Creates a proxy configuration with default header limits and timeouts.
     #[must_use]
     pub fn new(listener: ListenerMode, upstream: UpstreamTarget) -> Self {
         Self {
             listener,
             upstream,
             header_limits: HeaderLimits::default(),
+            tls_handshake_timeout: Duration::from_secs(5),
+            h1_head_read_timeout: Duration::from_secs(5),
         }
     }
 }

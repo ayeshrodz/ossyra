@@ -559,3 +559,359 @@ async fn s1_strips_hop_by_hop_both_directions_and_protects_forwarding_headers() 
     proxy.shutdown().await;
     upstream.shutdown().await;
 }
+
+#[tokio::test]
+async fn s1_keep_alive_and_chunked_succeed_and_smuggled_second_request_is_rejected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    // (a) Two valid keep-alive requests including a chunked request body on one TCP connection.
+    let valid_two = concat!(
+        "POST /one HTTP/1.1\r\nHost: ka.ossyra.test\r\nContent-Length: 3\r\n\r\nabc",
+        "POST /two HTTP/1.1\r\nHost: ka.ossyra.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    );
+    let mut stream = TcpStream::connect(proxy.addr()).await.expect("connect");
+    stream.write_all(valid_two.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    tokio::time::timeout(READ_TIMEOUT, stream.read_to_end(&mut raw))
+        .await
+        .expect("timeout")
+        .expect("read");
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(
+        text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "expected two 200 OK responses over keep-alive, got: {text:?}"
+    );
+    assert_eq!(upstream.captured_requests().len(), 2);
+
+    // (b) Valid Request #1 followed by smuggled Request #2 on same keep-alive connection.
+    let smuggled_req2_cases: &[(&str, &[u8])] = &[
+        (
+            "req2 CL+TE",
+            b"POST /smug HTTP/1.1\r\nHost: ka.ossyra.test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ),
+        (
+            "req2 duplicate identical CL",
+            b"POST /smug HTTP/1.1\r\nHost: ka.ossyra.test\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        ),
+        (
+            "req2 bare LF",
+            b"GET /smug HTTP/1.1\r\nHost: ka.ossyra.test\n\n",
+        ),
+    ];
+
+    let mut expected_upstream_count = 2usize;
+    for (label, req2_wire) in smuggled_req2_cases {
+        let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
+        s.write_all(b"GET /ok HTTP/1.1\r\nHost: ka.ossyra.test\r\n\r\n")
+            .await
+            .expect("write req1");
+        let mut resp1 = [0u8; 512];
+        let n1 = tokio::time::timeout(READ_TIMEOUT, s.read(&mut resp1))
+            .await
+            .expect("req1 timeout")
+            .expect("req1 read");
+        assert!(
+            String::from_utf8_lossy(&resp1[..n1]).contains("HTTP/1.1 200 OK"),
+            "case '{label}' expected 200 OK on Request #1"
+        );
+
+        s.write_all(req2_wire).await.expect("write req2");
+        let mut out = Vec::new();
+        tokio::time::timeout(READ_TIMEOUT, s.read_to_end(&mut out))
+            .await
+            .unwrap_or_else(|_| panic!("case '{label}' hung instead of closing"))
+            .expect("read");
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            out_str.contains("HTTP/1.1 400"),
+            "case '{label}' expected 400 on Request #2, got: {out_str:?}"
+        );
+        expected_upstream_count += 1;
+        assert_eq!(
+            upstream.captured_requests().len(),
+            expected_upstream_count,
+            "case '{label}' must not forward Request #2 upstream"
+        );
+    }
+
+    // (c) Pipelined valid Request #1 + smuggled Request #2 in one TCP write is also rejected.
+    let mut pipe = TcpStream::connect(proxy.addr()).await.expect("connect");
+    pipe.write_all(
+        b"GET /ok-pipe HTTP/1.1\r\nHost: ka.ossyra.test\r\n\r\n\
+          POST /smug-pipe HTTP/1.1\r\nHost: ka.ossyra.test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    )
+    .await
+    .expect("write pipelined");
+    let mut pipe_out = Vec::new();
+    tokio::time::timeout(READ_TIMEOUT, pipe.read_to_end(&mut pipe_out))
+        .await
+        .expect("pipelined timeout")
+        .expect("pipelined read");
+    assert!(
+        String::from_utf8_lossy(&pipe_out).contains("HTTP/1.1 400"),
+        "pipelined smuggled Request #2 must return 400, got: {:?}",
+        String::from_utf8_lossy(&pipe_out)
+    );
+    assert!(
+        upstream
+            .captured_requests()
+            .iter()
+            .all(|r| r.uri != "/smug-pipe"),
+        "pipelined smuggled Request #2 must never reach upstream"
+    );
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_rejects_leading_crlf_smuggled_request_one_zero_upstream() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    let payload = b"\r\n\r\nGET / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+    let resp = RawHttpClient::send_tcp(proxy.addr(), payload, READ_TIMEOUT)
+        .await
+        .expect("raw exchange");
+    assert_eq!(resp.status_code, Some(400));
+    assert!(resp.closed_by_peer);
+    assert!(upstream.captured_requests().is_empty());
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_tls_alpn_h2_rejects_raw_http1_bytes_zero_upstream() {
+    let pki = TestTlsPki::shared();
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy_tls = pki
+        .leaf_a
+        .server_config(&[b"h2", b"http/1.1"])
+        .expect("proxy tls config");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::TlsAlpn(Arc::new(ArcSwap::from(proxy_tls))),
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    let h2_client_cfg = pki.client_config(&[b"h2"]).expect("client tls config");
+    let raw_h1 = b"GET /smug-over-h2 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let resp = RawHttpClient::send_tls(
+        proxy.addr(),
+        "localhost",
+        h2_client_cfg,
+        raw_h1,
+        READ_TIMEOUT,
+    )
+    .await
+    .expect("raw tls exchange");
+
+    assert!(
+        resp.status_code != Some(200),
+        "ALPN h2 must NOT fall back to HTTP/1.1, got: {:?}",
+        String::from_utf8_lossy(&resp.raw)
+    );
+    assert!(
+        resp.closed_by_peer,
+        "ALPN h2 must close on invalid H2 preface"
+    );
+    assert!(
+        upstream.captured_requests().is_empty(),
+        "0 requests must reach upstream when ALPN h2 receives HTTP/1.1 bytes"
+    );
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_rejects_bare_lf_line2_fast_lone_cr_nul_invalid_tchar_and_padded_431() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let mut cfg = ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    );
+    cfg.header_limits = HeaderLimits {
+        max_header_count: 8,
+        max_single_header_bytes: 64,
+        max_total_header_bytes: 256,
+    };
+    let proxy = SpikeProxy::start(cfg).await.expect("start proxy");
+
+    let padded_hdr = format!(
+        "GET /pad HTTP/1.1\r\nHost: a.test\r\nX-Pad: {}v\r\n\r\n",
+        " ".repeat(80)
+    );
+    let cases: Vec<(&str, Vec<u8>, u16)> = vec![
+        (
+            "bare LF on line 2",
+            b"GET / HTTP/1.1\r\nHost: a.test\n\n".to_vec(),
+            400,
+        ),
+        (
+            "lone CR",
+            b"GET / HTTP/1.1\r\nHost: a.test\rX-Bad: 1\r\n\r\n".to_vec(),
+            400,
+        ),
+        (
+            "NUL byte",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Nul: a\0b\r\n\r\n".to_vec(),
+            400,
+        ),
+        (
+            "invalid tchar name",
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nBad(Name): 1\r\n\r\n".to_vec(),
+            400,
+        ),
+        (
+            "whitespace-padded oversized header",
+            padded_hdr.into_bytes(),
+            431,
+        ),
+        (
+            "asterisk-form on GET",
+            b"GET * HTTP/1.1\r\nHost: a.test\r\n\r\n".to_vec(),
+            400,
+        ),
+        (
+            "HTTP/1.0 Transfer-Encoding",
+            b"POST /old HTTP/1.0\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+            400,
+        ),
+    ];
+
+    for (label, payload, expected) in cases {
+        let resp = RawHttpClient::send_tcp(proxy.addr(), &payload, Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|e| panic!("case '{label}' io error: {e}"));
+        assert_eq!(
+            resp.status_code,
+            Some(expected),
+            "case '{label}' expected {expected}, got {:?} (raw: {:?})",
+            resp.status_code,
+            String::from_utf8_lossy(&resp.raw)
+        );
+        assert!(resp.closed_by_peer, "case '{label}' must close connection");
+    }
+
+    assert!(upstream.captured_requests().is_empty());
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_strips_untrusted_forwarded_headers_zero_trust() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    let raw_req = concat!(
+        "GET /zt HTTP/1.1\r\n",
+        "Host: zt.ossyra.test\r\n",
+        "X-Forwarded-For: 1.2.3.4\r\n",
+        "Forwarded: for=1.2.3.4\r\n",
+        "X-Real-IP: 1.2.3.4\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    let resp = RawHttpClient::send_tcp(proxy.addr(), raw_req.as_bytes(), READ_TIMEOUT)
+        .await
+        .expect("raw exchange");
+    assert_eq!(resp.status_code, Some(200));
+
+    let captured = upstream.captured_requests();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].header_values("x-forwarded-for"),
+        vec!["127.0.0.1"]
+    );
+    assert!(captured[0].header_values("forwarded").is_empty());
+    assert!(captured[0].header_values("x-real-ip").is_empty());
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn s1_h2_tls_to_h2_tls_uses_pinned_socket_addr_with_wildcard_san_offline() {
+    let pki = TestTlsPki::shared();
+    let upstream_tls = pki
+        .leaf_a
+        .server_config(&[b"h2"])
+        .expect("upstream h2 tls config");
+    let upstream = TestUpstream::start(TestUpstreamConfig {
+        protocol: Protocol::TlsAlpn(upstream_tls),
+        stream_mode: StreamMode::Echo,
+        ..Default::default()
+    })
+    .await
+    .expect("start upstream");
+
+    let proxy_tls = pki
+        .leaf_a
+        .server_config(&[b"h2", b"http/1.1"])
+        .expect("proxy tls config");
+    let upstream_client_tls = pki
+        .client_config(&[b"h2"])
+        .expect("upstream client tls config");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::TlsAlpn(Arc::new(ArcSwap::from(proxy_tls))),
+        UpstreamTarget::HttpsAlpn {
+            addr: upstream.addr(),
+            // Wildcard SAN (*.ossyra.test) — NOT resolvable in OS DNS!
+            server_name: "backend.ossyra.test".to_owned(),
+            client_config: upstream_client_tls,
+        },
+    ))
+    .await
+    .expect("start proxy");
+
+    let payload = Bytes::from_static(b"pinned-socket-addr-wildcard-san");
+    let req = Request::builder()
+        .version(Version::HTTP_2)
+        .method(Method::POST)
+        .uri("https://backend.ossyra.test/pinned")
+        .body(Full::new(payload.clone()))
+        .expect("valid h2 request");
+
+    let (status, _headers, body, _trailers) =
+        send_h2_tls_request(proxy.addr(), "backend.ossyra.test", req).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sha256_bytes(&body), sha256_bytes(&payload));
+    assert_eq!(upstream.captured_requests().len(), 1);
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}

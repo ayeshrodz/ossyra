@@ -24,9 +24,27 @@ const HOP_BY_HOP_HEADERS: &[&str] = &[
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
+    "proxy-connection",
     "transfer-encoding",
     "upgrade",
 ];
+
+/// Untrusted client-supplied forwarding headers stripped under zero-trust default.
+const UNTRUSTED_FORWARDED_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+];
+
+/// Validated body framing determined from a raw HTTP/1.1 request head.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawH1Framing {
+    None,
+    Fixed(u64),
+    Chunked,
+}
 
 /// Fail-closed validation rejection returned before any upstream dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -52,20 +70,24 @@ impl HygieneError {
 }
 
 /// Validates framing/limits, strips hop-by-hop headers while protecting canonical headers,
-/// and appends canonical forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Host`,
-/// `X-Forwarded-For`).
+/// strips untrusted client forwarding headers under zero-trust default, and sets canonical
+/// `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For`.
 pub fn validate_and_sanitize_request<B>(
     req: &mut Request<B>,
     is_tls: bool,
     peer_ip: Option<IpAddr>,
     limits: HeaderLimits,
 ) -> Result<(), HygieneError> {
-    // Stage 1: Validate framing, method, URI, Host/:authority, and header bounds.
+    // Stage 1: Validate method, URI, framing, H2 connection rules, Host/:authority, and bounds.
     if req.method() == Method::CONNECT {
         return Err(HygieneError::MethodNotAllowed("CONNECT is not allowed"));
     }
 
-    validate_header_limits(req.headers(), limits)?;
+    if req.uri() == "*" {
+        return Err(HygieneError::BadRequest("asterisk-form URI is not allowed"));
+    }
+
+    validate_header_limits_and_bytes(req.version(), req.headers(), limits)?;
 
     if req.headers().contains_key(header::UPGRADE) {
         return Err(HygieneError::BadRequest("unsolicited Upgrade header"));
@@ -78,67 +100,110 @@ pub fn validate_and_sanitize_request<B>(
     let version = req.version();
     strip_hop_by_hop(req.headers_mut(), version == Version::HTTP_2);
 
-    // Stage 3: Append canonical forwarding headers after stripping client hop-by-hop headers.
+    // Stage 3: Zero-trust default — strip all untrusted client forwarding headers before
+    // inserting canonical proxy-derived values.
+    for &name in UNTRUSTED_FORWARDED_HEADERS {
+        req.headers_mut().remove(name);
+    }
+
     let proto = if is_tls { "https" } else { "http" };
     req.headers_mut().insert(
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(proto),
     );
-    if let Ok(host_val) = HeaderValue::from_str(&validated_host) {
-        req.headers_mut()
-            .insert(HeaderName::from_static("x-forwarded-host"), host_val);
-    }
+
+    let host_val = HeaderValue::from_str(&validated_host)
+        .map_err(|_| HygieneError::BadRequest("invalid canonical Host header value"))?;
+    req.headers_mut()
+        .insert(HeaderName::from_static("x-forwarded-host"), host_val);
+
     if let Some(ip) = peer_ip {
-        let xff_name = HeaderName::from_static("x-forwarded-for");
-        let combined = match req
-            .headers()
-            .get(&xff_name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            Some(existing) => format!("{existing}, {ip}"),
-            None => ip.to_string(),
-        };
-        if let Ok(xff_val) = HeaderValue::from_str(&combined) {
-            req.headers_mut().insert(xff_name, xff_val);
+        let xff_val = HeaderValue::from_str(&ip.to_string())
+            .map_err(|_| HygieneError::BadRequest("invalid peer IP header value"))?;
+        req.headers_mut()
+            .insert(HeaderName::from_static("x-forwarded-for"), xff_val);
+    }
+
+    Ok(())
+}
+
+/// Scans a raw HTTP/1.1 head buffer (possibly incomplete) for fail-fast syntax violations:
+/// leading `\r`/`\n`, bare `\n`, lone `\r`, NUL, and non-HTAB control bytes.
+pub fn scan_h1_head_prefix(buf: &[u8]) -> Result<(), HygieneError> {
+    if let Some(&first) = buf.first()
+        && (first == b'\r' || first == b'\n')
+    {
+        return Err(HygieneError::BadRequest(
+            "leading CR/LF before HTTP/1.1 request line",
+        ));
+    }
+
+    for (idx, &b) in buf.iter().enumerate() {
+        match b {
+            b'\n' => {
+                if idx == 0 || buf[idx - 1] != b'\r' {
+                    return Err(HygieneError::BadRequest("bare LF in HTTP/1.1 request head"));
+                }
+            }
+            b'\r' => {
+                if let Some(&next) = buf.get(idx + 1)
+                    && next != b'\n'
+                {
+                    return Err(HygieneError::BadRequest("lone CR in HTTP/1.1 request head"));
+                }
+            }
+            0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F => {
+                return Err(HygieneError::BadRequest(
+                    "control character in HTTP/1.1 request head",
+                ));
+            }
+            _ => {}
         }
     }
 
     Ok(())
 }
 
-/// Pre-parses a raw HTTP/1.1 request head (`request-line\r\nheaders\r\n\r\n`) on the wire
-/// before `hyper` can silently normalize smuggling patterns such as `Content-Length` +
-/// `Transfer-Encoding`, duplicate identical `Content-Length`, bare LF, or obs-fold.
-pub fn validate_raw_h1_head(head: &[u8], limits: HeaderLimits) -> Result<(), HygieneError> {
-    // Reject bare LF anywhere in the request head.
-    for (idx, &b) in head.iter().enumerate() {
-        if b == b'\n' && (idx == 0 || head[idx - 1] != b'\r') {
-            return Err(HygieneError::BadRequest("bare LF in HTTP/1.1 request head"));
-        }
+/// Pre-parses a complete raw HTTP/1.1 request head (`request-line\r\nheaders\r\n\r\n`) on the
+/// wire before `hyper` can silently normalize smuggling patterns such as `Content-Length` +
+/// `Transfer-Encoding`, duplicate identical `Content-Length`, leading `\r\n`, bare LF, or obs-fold.
+pub fn validate_raw_h1_head(
+    head: &[u8],
+    limits: HeaderLimits,
+) -> Result<RawH1Framing, HygieneError> {
+    scan_h1_head_prefix(head)?;
+
+    if head.last() == Some(&b'\r') {
+        return Err(HygieneError::BadRequest("trailing lone CR in request head"));
     }
 
-    let trimmed = head.strip_suffix(b"\r\n\r\n").unwrap_or(head);
+    let trimmed = head
+        .strip_suffix(b"\r\n\r\n")
+        .ok_or(HygieneError::BadRequest(
+            "unterminated HTTP/1.1 request head",
+        ))?;
     let text = std::str::from_utf8(trimmed)
         .map_err(|_| HygieneError::BadRequest("non-UTF8 bytes in HTTP/1.1 request head"))?;
     let mut lines = text.split("\r\n");
 
     let request_line = lines
         .next()
-        .ok_or(HygieneError::BadRequest("empty HTTP/1.1 request"))?;
+        .filter(|l| !l.is_empty())
+        .ok_or(HygieneError::BadRequest("empty HTTP/1.1 request line"))?;
     if request_line.starts_with("PRI ") || request_line.ends_with("HTTP/2.0") {
         return Err(HygieneError::BadRequest("h2c prior knowledge forbidden"));
     }
+    let is_http10 = request_line.ends_with(" HTTP/1.0");
 
     let mut header_count = 0usize;
     let mut total_bytes = 0usize;
+    let mut cl_value: Option<u64> = None;
     let mut cl_count = 0usize;
     let mut te_count = 0usize;
 
     for line in lines {
         if line.is_empty() {
-            break;
+            return Err(HygieneError::BadRequest("unexpected empty line in headers"));
         }
         if line.starts_with(' ') || line.starts_with('\t') {
             return Err(HygieneError::BadRequest("obs-fold header continuation"));
@@ -146,27 +211,40 @@ pub fn validate_raw_h1_head(head: &[u8], limits: HeaderLimits) -> Result<(), Hyg
         let (name, raw_val) = line
             .split_once(':')
             .ok_or(HygieneError::BadRequest("malformed header line"))?;
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(HygieneError::BadRequest("invalid header name"));
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err(HygieneError::BadRequest("invalid header name token"));
         }
-        let val = raw_val.trim();
 
+        // Measure pre-trim raw header bytes so whitespace-padded bombs cannot evade 431.
         header_count += 1;
         if header_count > limits.max_header_count {
             return Err(HygieneError::HeadersTooLarge("too many headers"));
         }
-        let entry_len = name.len().saturating_add(val.len());
-        if entry_len > limits.max_single_header_bytes {
+        let raw_entry_len = name.len().saturating_add(raw_val.len());
+        if raw_entry_len > limits.max_single_header_bytes {
             return Err(HygieneError::HeadersTooLarge("single header too large"));
         }
-        total_bytes = total_bytes.saturating_add(entry_len);
+        total_bytes = total_bytes.saturating_add(raw_entry_len);
         if total_bytes > limits.max_total_header_bytes {
             return Err(HygieneError::HeadersTooLarge("total headers too large"));
         }
 
+        let val = raw_val.trim();
         if name.eq_ignore_ascii_case("content-length") {
             cl_count += 1;
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HygieneError::BadRequest("invalid Content-Length"));
+            }
+            let parsed = val
+                .parse::<u64>()
+                .map_err(|_| HygieneError::BadRequest("Content-Length overflow"))?;
+            cl_value = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if is_http10 {
+                return Err(HygieneError::BadRequest(
+                    "Transfer-Encoding forbidden on HTTP/1.0",
+                ));
+            }
             te_count += 1;
             if !val.eq_ignore_ascii_case("chunked") {
                 return Err(HygieneError::BadRequest(
@@ -190,7 +268,13 @@ pub fn validate_raw_h1_head(head: &[u8], limits: HeaderLimits) -> Result<(), Hyg
         ));
     }
 
-    Ok(())
+    if te_count == 1 {
+        Ok(RawH1Framing::Chunked)
+    } else if let Some(len) = cl_value {
+        Ok(RawH1Framing::Fixed(len))
+    } else {
+        Ok(RawH1Framing::None)
+    }
 }
 
 /// Strips RFC 9110 hop-by-hop headers from an upstream response before sending downstream.
@@ -198,7 +282,36 @@ pub fn sanitize_response_headers(headers: &mut HeaderMap, downstream_version: Ve
     strip_hop_by_hop(headers, downstream_version == Version::HTTP_2);
 }
 
-fn validate_header_limits(headers: &HeaderMap, limits: HeaderLimits) -> Result<(), HygieneError> {
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_disallowed_value_ctl(b: u8) -> bool {
+    matches!(b, 0x00..=0x08 | 0x0A..=0x1F | 0x7F)
+}
+
+fn validate_header_limits_and_bytes(
+    version: Version,
+    headers: &HeaderMap,
+    limits: HeaderLimits,
+) -> Result<(), HygieneError> {
     if headers.len() > limits.max_header_count {
         return Err(HygieneError::HeadersTooLarge("too many headers"));
     }
@@ -206,9 +319,18 @@ fn validate_header_limits(headers: &HeaderMap, limits: HeaderLimits) -> Result<(
     let mut total_bytes = 0usize;
     for (name, value) in headers {
         let bytes = value.as_bytes();
-        if bytes.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0) {
+        if bytes.iter().any(|&b| is_disallowed_value_ctl(b)) {
             return Err(HygieneError::BadRequest("malformed header value bytes"));
         }
+        if version == Version::HTTP_2
+            && (bytes.first().is_some_and(|&b| b == b' ' || b == b'\t')
+                || bytes.last().is_some_and(|&b| b == b' ' || b == b'\t'))
+        {
+            return Err(HygieneError::BadRequest(
+                "HTTP/2 header value has leading or trailing whitespace",
+            ));
+        }
+
         let entry_len = name.as_str().len().saturating_add(bytes.len());
         if entry_len > limits.max_single_header_bytes {
             return Err(HygieneError::HeadersTooLarge("single header too large"));
@@ -223,6 +345,26 @@ fn validate_header_limits(headers: &HeaderMap, limits: HeaderLimits) -> Result<(
 }
 
 fn validate_framing_headers(version: Version, headers: &HeaderMap) -> Result<(), HygieneError> {
+    if version == Version::HTTP_2 {
+        for forbidden in ["connection", "keep-alive", "proxy-connection"] {
+            if headers.contains_key(forbidden) {
+                return Err(HygieneError::BadRequest(
+                    "connection-specific header forbidden on HTTP/2",
+                ));
+            }
+        }
+        for te_val in headers.get_all(header::TE) {
+            let valid_trailers = te_val
+                .to_str()
+                .is_ok_and(|s| s.eq_ignore_ascii_case("trailers"));
+            if !valid_trailers {
+                return Err(HygieneError::BadRequest(
+                    "HTTP/2 TE header must only contain trailers",
+                ));
+            }
+        }
+    }
+
     let cl_values: Vec<&HeaderValue> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
     let te_values: Vec<&HeaderValue> = headers.get_all(header::TRANSFER_ENCODING).iter().collect();
 
@@ -249,6 +391,11 @@ fn validate_framing_headers(version: Version, headers: &HeaderMap) -> Result<(),
         if version == Version::HTTP_2 {
             return Err(HygieneError::BadRequest(
                 "Transfer-Encoding forbidden on HTTP/2",
+            ));
+        }
+        if version == Version::HTTP_10 {
+            return Err(HygieneError::BadRequest(
+                "Transfer-Encoding forbidden on HTTP/1.0",
             ));
         }
         if te_values.len() > 1 {
@@ -607,5 +754,150 @@ mod tests {
             headers.get("x-upstream-e2e").and_then(|v| v.to_str().ok()),
             Some("kept")
         );
+    }
+
+    #[test]
+    fn rejects_leading_crlf_and_empty_request_line() {
+        let head = b"\r\n\r\nGET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let err = validate_raw_h1_head(head, HeaderLimits::default())
+            .expect_err("leading CRLF must be rejected");
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_bare_lf_line2_lone_cr_nul_and_invalid_tchar() {
+        let bare_lf_line2 = b"GET / HTTP/1.1\r\nHost: a.test\n\n";
+        assert_eq!(
+            validate_raw_h1_head(bare_lf_line2, HeaderLimits::default())
+                .expect_err("bare LF on line 2 must be rejected")
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let lone_cr = b"GET / HTTP/1.1\r\nHost: a.test\rX-Foo: bar\r\n\r\n";
+        assert_eq!(
+            validate_raw_h1_head(lone_cr, HeaderLimits::default())
+                .expect_err("lone CR must be rejected")
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let nul_byte = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Nul: a\0b\r\n\r\n";
+        assert_eq!(
+            validate_raw_h1_head(nul_byte, HeaderLimits::default())
+                .expect_err("NUL byte must be rejected")
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let bad_tchar = b"GET / HTTP/1.1\r\nHost: a.test\r\nBad(Name): val\r\n\r\n";
+        assert_eq!(
+            validate_raw_h1_head(bad_tchar, HeaderLimits::default())
+                .expect_err("non-tchar header name must be rejected")
+                .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_oversized_raw_header() {
+        let limits = HeaderLimits {
+            max_header_count: 8,
+            max_single_header_bytes: 32,
+            max_total_header_bytes: 128,
+        };
+        let padded = format!(
+            "GET / HTTP/1.1\r\nHost: a.test\r\nX-Pad: {}v\r\n\r\n",
+            " ".repeat(48)
+        );
+        let err = validate_raw_h1_head(padded.as_bytes(), limits)
+            .expect_err("whitespace-padded header exceeding pre-trim limit must return 431");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn rejects_asterisk_form_uri() {
+        let mut req = h1_req("*");
+        let err = validate_and_sanitize_request(&mut req, false, None, HeaderLimits::default())
+            .expect_err("asterisk-form URI on GET must be rejected");
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_h2_forbidden_connection_headers_and_whitespace_values() {
+        for (k, v) in [
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("proxy-connection", "keep-alive"),
+            ("te", "gzip"),
+        ] {
+            let mut req = Request::builder()
+                .version(Version::HTTP_2)
+                .uri("https://localhost/h2")
+                .header(k, v)
+                .body(())
+                .expect("valid request");
+            let err = validate_and_sanitize_request(&mut req, true, None, HeaderLimits::default())
+                .expect_err("H2 forbidden connection header must be rejected");
+            assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn rejects_h2_leading_or_trailing_whitespace_header_value() {
+        let mut req = Request::builder()
+            .version(Version::HTTP_2)
+            .uri("https://localhost/h2")
+            .header("x-space", HeaderValue::from_static(" leading"))
+            .body(())
+            .expect("valid request");
+        let err = validate_and_sanitize_request(&mut req, true, None, HeaderLimits::default())
+            .expect_err("H2 leading space in header value must be rejected");
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_http10_transfer_encoding() {
+        let mut req = Request::builder()
+            .version(Version::HTTP_10)
+            .uri("/old")
+            .header("host", "a.test")
+            .header("transfer-encoding", "chunked")
+            .body(())
+            .expect("valid request");
+        let err = validate_and_sanitize_request(&mut req, false, None, HeaderLimits::default())
+            .expect_err("HTTP/1.0 Transfer-Encoding must be rejected");
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn strips_untrusted_forwarded_headers_under_zero_trust_default() {
+        let mut req = h1_req("/zt");
+        req.headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        req.headers_mut()
+            .insert("forwarded", HeaderValue::from_static("for=1.2.3.4"));
+        req.headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
+
+        validate_and_sanitize_request(
+            &mut req,
+            false,
+            Some("127.0.0.1".parse().expect("ip")),
+            HeaderLimits::default(),
+        )
+        .expect("valid request must pass");
+
+        assert_eq!(
+            req.headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1")
+        );
+        assert!(!req.headers().contains_key("forwarded"));
+        assert!(!req.headers().contains_key("x-real-ip"));
     }
 }

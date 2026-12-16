@@ -23,8 +23,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ossyra-test-harness = { path = "../ossyra-test-harness" }
+ossyra-test-harness = { version = "0.0.0", path = "../ossyra-test-harness" }
 sha2.workspace = true

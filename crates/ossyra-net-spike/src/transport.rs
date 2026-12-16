@@ -1,8 +1,9 @@
 //! Upstream HTTP transport abstraction encapsulating `hyper-util` client details.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::{Request, Response, Uri, Version, header};
@@ -11,8 +12,10 @@ use http_body_util::combinators::UnsyncBoxBody;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use thiserror::Error;
+use tokio::net::TcpStream;
+use tower_service::Service;
 
 use crate::config::UpstreamTarget;
 
@@ -36,6 +39,30 @@ pub trait UpstreamTransport: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<Response<BoxBody>, TransportError>> + Send + '_>>;
 }
 
+/// Pinned-address TCP connector that dials `SocketAddr` directly without OS DNS resolution,
+/// allowing `hyper-rustls` to verify TLS SNI/SAN against the URI's logical hostname.
+#[derive(Clone, Copy, Debug)]
+struct FixedAddrConnector(SocketAddr);
+
+impl Service<Uri> for FixedAddrConnector {
+    type Response = TokioIo<TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let addr = self.0;
+        Box::pin(async move {
+            let stream = TcpStream::connect(addr).await?;
+            let _ = stream.set_nodelay(true);
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
 enum ClientKind {
     Http1 {
         addr: SocketAddr,
@@ -44,7 +71,7 @@ enum ClientKind {
     HttpsAlpn {
         addr: SocketAddr,
         server_name: String,
-        client: Client<HttpsConnector<HttpConnector>, BoxBody>,
+        client: Client<HttpsConnector<FixedAddrConnector>, BoxBody>,
     },
 }
 
@@ -69,12 +96,6 @@ impl HyperUpstreamTransport {
                 server_name,
                 client_config,
             } => {
-                let mut http = HttpConnector::new();
-                http.enforce_http(false);
-                // Bind IPv4 loopback when targeting IPv4 loopback to avoid IPv6 localhost mismatch.
-                if addr.is_ipv4() && addr.ip().is_loopback() {
-                    http.set_local_address(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-                }
                 let mut tls_cfg = (*client_config).clone();
                 // hyper-rustls sets ALPN itself via enable_http1/enable_http2.
                 tls_cfg.alpn_protocols.clear();
@@ -83,7 +104,7 @@ impl HyperUpstreamTransport {
                     .https_only()
                     .enable_http1()
                     .enable_http2()
-                    .wrap_connector(http);
+                    .wrap_connector(FixedAddrConnector(addr));
                 let client = Client::builder(TokioExecutor::new()).build(https);
                 ClientKind::HttpsAlpn {
                     addr,

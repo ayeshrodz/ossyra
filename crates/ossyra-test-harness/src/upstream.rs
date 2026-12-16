@@ -222,6 +222,12 @@ impl TestUpstream {
     }
 }
 
+impl Drop for TestUpstream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     config: TestUpstreamConfig,
@@ -280,8 +286,12 @@ async fn handle_connection(
         }
         Protocol::TlsAlpn(ref server_cfg) => {
             let acceptor = TlsAcceptor::from(Arc::clone(server_cfg));
-            let Ok(tls_stream) = acceptor.accept(stream).await else {
-                return;
+            let tls_stream = tokio::select! {
+                () = cancel.cancelled() => return,
+                res = acceptor.accept(stream) => match res {
+                    Ok(s) => s,
+                    Err(_) => return,
+                },
             };
             let io = TokioIo::new(tls_stream);
             let builder = auto::Builder::new(TokioExecutor::new());
@@ -354,17 +364,7 @@ async fn handle_request(
         StreamMode::FixedStream {
             total_bytes,
             chunk_size,
-        } => {
-            let size = chunk_size.max(1);
-            let mut remaining = total_bytes;
-            let mut chunks = Vec::new();
-            while remaining > 0 {
-                let take = remaining.min(size);
-                chunks.push(Bytes::from(vec![b'x'; take]));
-                remaining -= take;
-            }
-            UpstreamBody::from_chunks(chunks, None, trailers)
-        }
+        } => UpstreamBody::fixed_stream(total_bytes, chunk_size.max(1), trailers),
     };
 
     let mut resp = Response::builder().status(config.response_status);
@@ -376,6 +376,8 @@ async fn handle_request(
 
 struct UpstreamBody {
     chunks: std::collections::VecDeque<Bytes>,
+    fixed_remaining: usize,
+    fixed_template: Option<Bytes>,
     gate: Option<AsyncGate>,
     emitted_first: bool,
     gate_fut: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
@@ -390,7 +392,22 @@ impl UpstreamBody {
     ) -> Self {
         Self {
             chunks: chunks.into_iter().filter(|c| !c.is_empty()).collect(),
+            fixed_remaining: 0,
+            fixed_template: None,
             gate,
+            emitted_first: false,
+            gate_fut: None,
+            trailers,
+        }
+    }
+
+    fn fixed_stream(total_bytes: usize, chunk_size: usize, trailers: Option<HeaderMap>) -> Self {
+        let template_len = chunk_size.min(total_bytes.max(1));
+        Self {
+            chunks: std::collections::VecDeque::new(),
+            fixed_remaining: total_bytes,
+            fixed_template: Some(Bytes::from(vec![b'x'; template_len])),
+            gate: None,
             emitted_first: false,
             gate_fut: None,
             trailers,
@@ -404,7 +421,8 @@ impl Body for UpstreamBody {
 
     fn size_hint(&self) -> hyper::body::SizeHint {
         if self.gate.is_none() && self.trailers.is_none() {
-            let exact: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
+            let queued: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
+            let exact = queued.saturating_add(self.fixed_remaining as u64);
             hyper::body::SizeHint::with_exact(exact)
         } else {
             hyper::body::SizeHint::default()
@@ -432,6 +450,16 @@ impl Body for UpstreamBody {
         }
 
         if let Some(chunk) = self.chunks.pop_front() {
+            self.emitted_first = true;
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+
+        if self.fixed_remaining > 0
+            && let Some(template) = &self.fixed_template
+        {
+            let take = self.fixed_remaining.min(template.len());
+            let chunk = template.slice(..take);
+            self.fixed_remaining -= take;
             self.emitted_first = true;
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
