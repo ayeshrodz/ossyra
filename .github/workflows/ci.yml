@@ -5,13 +5,15 @@ on:
     branches: [main]
   push:
     branches: [main]
+  schedule:
+    - cron: "0 6 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,33 +25,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Cargo workspace presence
+        with:
+          persist-credentials: false
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
         with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
           components: rustfmt
       - name: Check formatting
         if: steps.workspace.outputs.exists == 'true'
         run: cargo fmt --all -- --check
       - name: Skip notice (pre-workspace)
         if: steps.workspace.outputs.exists != 'true'
-        run: echo "No Cargo.toml yet; Rust formatting check will enforce automatically once workspace is initialized."
+        run: echo "No root Cargo.toml yet; Rust formatting check enforces automatically once workspace is initialized."
 
   clippy:
     name: clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Cargo workspace presence
+        with:
+          persist-credentials: false
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
         with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
@@ -58,59 +94,119 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Skip notice (pre-workspace)
         if: steps.workspace.outputs.exists != 'true'
-        run: echo "No Cargo.toml yet; Clippy check will enforce automatically once workspace is initialized."
+        run: echo "No root Cargo.toml yet; Clippy check enforces automatically once workspace is initialized."
 
   test:
     name: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Cargo workspace presence
+        with:
+          persist-credentials: false
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
-      - name: Run unit and integration tests
+      - name: Fetch locked dependencies
         if: steps.workspace.outputs.exists == 'true'
-        run: cargo test --workspace --lib --tests --locked
+        run: cargo fetch --locked
+      - name: Run unit and integration tests offline
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo test --workspace --lib --tests --locked --offline
       - name: Skip notice (pre-workspace)
         if: steps.workspace.outputs.exists != 'true'
-        run: echo "No Cargo.toml yet; test suite will enforce automatically once workspace is initialized."
+        run: echo "No root Cargo.toml yet; offline test suite enforces automatically once workspace is initialized."
 
   doc-test:
     name: doc-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Cargo workspace presence
+        with:
+          persist-credentials: false
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
-      - name: Run documentation tests
+      - name: Fetch locked dependencies
         if: steps.workspace.outputs.exists == 'true'
-        run: cargo test --workspace --doc --locked
+        run: cargo fetch --locked
+      - name: Run documentation tests offline
+        if: steps.workspace.outputs.exists == 'true'
+        run: cargo test --workspace --doc --locked --offline
       - name: Skip notice (pre-workspace)
         if: steps.workspace.outputs.exists != 'true'
-        run: echo "No Cargo.toml yet; doc-tests will enforce automatically once workspace is initialized."
+        run: echo "No root Cargo.toml yet; doc-tests enforce automatically once workspace is initialized."
 
   build-release:
     name: build-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Cargo workspace presence
+        with:
+          persist-credentials: false
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
       - name: Build release targets
@@ -118,22 +214,53 @@ jobs:
         run: cargo build --workspace --release --locked
       - name: Skip notice (pre-workspace)
         if: steps.workspace.outputs.exists != 'true'
-        run: echo "No Cargo.toml yet; release build check will enforce automatically once workspace is initialized."
+        run: echo "No root Cargo.toml yet; release build check enforces automatically once workspace is initialized."
 
   audit:
     name: audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Check Cargo.lock presence
         id: lockfile
         run: |
           if [ -f Cargo.lock ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Run cargo-audit
+      - name: Install cargo-audit
         if: steps.lockfile.outputs.exists == 'true'
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - name: Run cargo-audit (deny warnings)
+        if: steps.lockfile.outputs.exists == 'true'
+        run: cargo audit --deny warnings
       - name: Skip notice (pre-lockfile)
         if: steps.lockfile.outputs.exists != 'true'
-        run: echo "No Cargo.lock yet; RustSec advisory check will enforce automatically once dependencies are locked."
+        run: echo "No Cargo.lock yet; RustSec advisory check enforces automatically once dependencies are locked."
+
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check Cargo.lock and deny.toml presence (fail-closed once locked)
+        id: lockfile
+        run: |
+          if [ -f Cargo.lock ]; then
+            if [ ! -f deny.toml ]; then
+              echo "ERROR: Cargo.lock exists without deny.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run cargo-deny
+        if: steps.lockfile.outputs.exists == 'true'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - name: Skip notice (pre-lockfile)
+        if: steps.lockfile.outputs.exists != 'true'
+        run: echo "No Cargo.lock yet; license, source, and duplicate-crypto checks enforce fail-closed once dependencies are locked."
