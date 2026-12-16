@@ -12,6 +12,15 @@ Architecture validation (Phase 0). Product implementation has not yet started.
 - **Local-first reliability:** Live request forwarding and policy enforcement operate locally from immutable compiled snapshots without depending on external providers or synchronous database calls.
 - **Versioned, auditable security policy:** Configuration and security policies are typed, validated before activation, applied atomically, and support rollback to last-known-good snapshots.
 
+## Phase 0 Architecture Documentation
+
+- [ADR-0001: Networking Foundation Selection](docs/adr/0001-networking-foundation.md) *(Proposed)*
+- [ADR-0002: Modular Monolith & Data-Plane / Control-Plane Boundary](docs/adr/0002-modular-monolith-and-plane-boundaries.md) *(Proposed)*
+- [ADR-0003: Configuration Domains, Policy Lifecycle & Persistence Boundaries](docs/adr/0003-configuration-policy-and-persistence.md) *(Proposed)*
+- [Initial Domain Model](docs/architecture/domain-model.md)
+- [Initial Threat Model & Failure-Mode Matrix](docs/security/threat-model.md)
+- [Test Strategy, Verification Harness & Benchmark Plan](docs/testing/test-strategy.md)
+
 ## Licensing
 
 Licence selection is pending maintainer decision. All rights reserved until a licence is explicitly added.
