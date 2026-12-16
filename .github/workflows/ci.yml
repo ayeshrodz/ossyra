@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,13 +27,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo workspace presence
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
         with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
           components: rustfmt
       - name: Check formatting
         if: steps.workspace.outputs.exists == 'true'
@@ -49,13 +64,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo workspace presence
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
         with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
@@ -73,12 +103,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo workspace presence
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
       - name: Fetch locked dependencies
@@ -98,12 +144,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo workspace presence
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
       - name: Fetch locked dependencies
@@ -123,12 +185,28 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo workspace presence
+      - name: Check Cargo workspace and pinned toolchain
         id: workspace
         run: |
-          if [ -f Cargo.toml ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+          if [ -f Cargo.toml ]; then
+            if [ ! -f rust-toolchain.toml ]; then
+              echo "ERROR: Cargo.toml exists without rust-toolchain.toml" >&2
+              exit 1
+            fi
+            channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+            if [ -z "$channel" ]; then
+              echo "ERROR: Could not parse channel from rust-toolchain.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.workspace.outputs.exists == 'true'
+        with:
+          toolchain: ${{ steps.workspace.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.workspace.outputs.exists == 'true'
       - name: Build release targets
@@ -149,12 +227,14 @@ jobs:
         id: lockfile
         run: |
           if [ -f Cargo.lock ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Install cargo-audit
+        if: steps.lockfile.outputs.exists == 'true'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-audit
       - name: Run cargo-audit (deny warnings)
         if: steps.lockfile.outputs.exists == 'true'
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          deny-warnings: true
+        run: cargo audit --deny warnings
       - name: Skip notice (pre-lockfile)
         if: steps.lockfile.outputs.exists != 'true'
         run: echo "No Cargo.lock yet; RustSec advisory check enforces automatically once dependencies are locked."
@@ -166,13 +246,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check Cargo.lock and deny.toml presence
-        id: deny_cfg
+      - name: Check Cargo.lock and deny.toml presence (fail-closed once locked)
+        id: lockfile
         run: |
-          if [ -f Cargo.lock ] && [ -f deny.toml ]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "enabled=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -f Cargo.lock ]; then
+            if [ ! -f deny.toml ]; then
+              echo "ERROR: Cargo.lock exists without deny.toml" >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Run cargo-deny
-        if: steps.deny_cfg.outputs.enabled == 'true'
+        if: steps.lockfile.outputs.exists == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-      - name: Skip notice (pre-deny-config)
-        if: steps.deny_cfg.outputs.enabled != 'true'
-        run: echo "No Cargo.lock/deny.toml yet; license, source, and duplicate-crypto checks enforce once workspace is initialized."
+      - name: Skip notice (pre-lockfile)
+        if: steps.lockfile.outputs.exists != 'true'
+        run: echo "No Cargo.lock yet; license, source, and duplicate-crypto checks enforce fail-closed once dependencies are locked."

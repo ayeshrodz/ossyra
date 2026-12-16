@@ -26,12 +26,13 @@ ossyra/
 ├── rust-toolchain.toml             # Pinned stable toolchain (added when workspace initializes in Issue #1)
 └── crates/
     ├── ossyra-domain/              # Pure domain model (16 core entities), Provenance, typed IDs,
-    │                               # validating NormalizedPath, config schemas, SecretRef, SecretScope,
+    │                               # validating NormalizedPath & SecretRef, config schemas, SecretScope,
     │                               # SecretReader/SecretWriter traits, UpstreamHealthSnapshot,
-    │                               # TelemetryDropSummary, TlsReloader trait (zero HTTP/SQLite/Tokio deps)
+    │                               # TelemetryDropSummary, TlsReloader & StagedTlsBundle (zero HTTP/TLS/SQLite/Tokio deps)
     ├── ossyra-policy/              # Policy AST, validator, conflict detector, lifecycle state machine,
-    │                               # sealed CompiledEnforcedAction, CompiledRuntimeSnapshot (NO TLS keys),
-    │                               # CompiledRouter, CompiledTrustedProxyMap (per ListenerId),
+    │                               # sealed EnforceableProvenance, CompiledEnforcedAction & TrustedContextBinding,
+    │                               # CompiledRuntimeSnapshot (NO TLS keys), CompiledRouter,
+    │                               # CompiledTrustedProxyMap (per ListenerId),
     │                               # SnapshotReader & SnapshotPublisher (arc-swap + std::sync::Mutex + watch),
     │                               # deterministic hot-path evaluator, historical simulator (Phase 7)
     ├── ossyra-telemetry/           # Bounded dual-lane async channels (TelemetryEmitter/Consumer),
@@ -248,8 +249,11 @@ impl SnapshotPublisher {
 
 **Key Properties:**
 - **Serialized Publish/Rollback & Strictly Monotonic Generations:** The entire critical section (`next_generation` increment + `inner.swap` + `verified_lkg_history` update + `generation_tx.send`) executes under a single `std::sync::Mutex`, eliminating out-of-order swaps and ensuring every activation — including rollbacks — advances `generation` monotonically.
-- **Targeted Policy Rollback vs. Emergency LKG Fallback:** Normal manual or canary-threshold rollbacks do **not** blindly pop whole snapshots; `ossyra-controlplane` recompiles a fresh snapshot reverting *only* the target `PolicyVersion` to `previous_version_id` (preserving concurrent emergency `Deny` blocks, route changes, and TLS rotations) and calls `publish()`. `emergency_rollback_to_snapshot(target_snapshot_id)` is reserved strictly for degraded-storage/compiler emergencies and targets only verified non-canary snapshots (see ADR-0003 §4.2).
-- **Decoupled TLS Certificate Reload (`TlsReloader`):** `ossyra-dataplane` owns `TlsCertStore` (`ArcSwap<CompiledTlsRegistry>`). During a reload that changes TLS certs alongside routes/policies, `ossyra-controlplane` first invokes `TlsReloader::stage_and_validate(bundle)` (which resolves `SecretRef` via a `TlsKey`-scoped `SecretReader`, verifies `0600` key-file perms, parses PEM, cross-checks cert/key match and expiry). Only if TLS staging AND snapshot compilation both succeed does the control plane commit `TlsReloader::commit_staged()` and `SnapshotPublisher::publish()`. Rotated/revoked private keys are dropped immediately (zero multi-generation retention) and policy rollbacks never revert TLS certificates.
+- **Targeted Policy Rollback vs. Emergency LKG Fallback:** Normal manual or canary-threshold rollbacks do **not** blindly pop whole snapshots; `ossyra-controlplane` recompiles a fresh snapshot reverting *only* the target `PolicyVersion` to `previous_version_id` (preserving concurrent emergency `Deny` blocks, route changes, and TLS rotations) and calls `publish()`. `emergency_rollback_to_snapshot(target_snapshot_id)` is reserved strictly for degraded-storage/compiler emergencies and targets only verified non-canary snapshots (see ADR-0003 §3.2).
+- **Serialized Decoupled TLS Certificate Reload (`TlsReloader` + RAII `StagedTlsBundle`):** `ossyra-dataplane` owns `TlsCertStore` (`ArcSwap<CompiledTlsRegistry>`). `TlsReloader` (trait defined in `ossyra-domain` with zero `rustls`/`tokio` deps) uses a **value-returning RAII staging handle** rather than mutable server-side staging slots:
+  - `stage_and_validate(&self, bundle) -> Result<StagedTlsBundle, TlsReloadError>`: resolves `SecretRef` via a `TlsKey`-scoped `SecretReader`, verifies `0600` key-file perms, parses PEM, cross-checks cert/key match and expiry, and returns an opaque `StagedTlsBundle(Box<dyn Any + Send>)` whose inner `Drop` implementation immediately zeroizes and drops private key material if dropped uncommitted (e.g., when snapshot compilation fails).
+  - `commit(&self, staged: StagedTlsBundle)`: atomically swaps `TlsCertStore` and drops the prior key immediately (zero multi-generation key retention).
+  - **Reload Transaction Serialization:** `ossyra-controlplane` wraps the entire reload transaction (`stage_and_validate -> compile_snapshot -> commit(staged) + SnapshotPublisher::publish()`) under a single `reload_tx_lock: tokio::sync::Mutex<()>` so concurrent reloads can never interleave TLS commits with snapshot generations. Policy rollbacks never revert TLS certificates.
 - **Security-Safe Long-Lived Runtime State:** Upstream connection pools are keyed in `UpstreamRuntimeRegistry` by **`(UpstreamId, target_tls_ssrf_config_digest)`**. Unchanged upstreams retain warm keep-alive pools across reloads; any change to upstream target addresses, `tls_client_config`, CA bundle, or SSRF policy changes the digest so new requests immediately use fresh validated pools while old pools drain.
 
 ### 3.2 Bounded Async Telemetry Contract & Backpressure Isolation (`ossyra-telemetry`)

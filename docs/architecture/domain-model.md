@@ -1,6 +1,6 @@
 # Ossyra — Initial Domain Model
 
-This document defines the 16 core domain entities, provenance safety guards, canonical value primitives, and validation boundaries in `ossyra-domain`. All domain types remain strictly decoupled from HTTP framework crates (`hyper`, `axum`, `rustls`) and storage driver types (`rusqlite`).
+This document defines the 16 core domain entities, canonical value primitives, and validation boundaries in `ossyra-domain`, together with the sealed policy-compilation proof types owned strictly by `ossyra-policy` (`EnforceableProvenance`, `CompiledEnforcedAction`, `TrustedContextBinding`). All domain types remain strictly decoupled from HTTP framework crates (`hyper`, `axum`, `rustls`) and storage driver types (`rusqlite`).
 
 ---
 
@@ -19,9 +19,11 @@ pub enum Provenance {
     Inferred,      // Hypothesised from observations or analysis; uncertain
 }
 
+/// Crate ownership: `ossyra-policy` (NOT `ossyra-domain`).
 /// Sealed proof witness minted ONLY inside `ossyra-policy` after verifying lifecycle state,
 /// operator approval, and persisted AuditRecord existence.
-/// Intentionally does NOT derive `Deserialize` and exposes NO public constructors or fields.
+/// Because it lives in `ossyra-policy` with private fields and NO `pub` constructors or `Deserialize`,
+/// neither `ossyra-admin`, `ossyra-storage`, nor `ossyra-controlplane` can forge it at compile time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnforceableProvenance(EnforceableProvenanceInner);
 
@@ -100,6 +102,7 @@ pub enum PolicyActionSpec {
     Enforce(HardEnforcementActionSpec),
 }
 
+/// Crate ownership: `ossyra-policy` (NOT `ossyra-domain`).
 /// Sealed runtime enforcement token minted ONLY by `ossyra-policy`'s compiler after
 /// verifying `lifecycle_state`, `ApprovalRecord`, `AuditRecordId`, and provenance rules.
 /// Cannot be deserialized from external DTOs or SQLite rows directly.
@@ -141,8 +144,11 @@ pub enum ConfigOrigin {
 pub struct NormalizedPath(String);
 
 /// Opaque typed reference to a secret managed by scoped `SecretReader` (never plaintext).
-/// Valid Phase 1-3 URI grammar: `file://<abs-path>`, `env://<VAR>`, `systemd-cred://<name>`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Intentionally does NOT derive `Deserialize`; implements custom validating `Deserialize`
+/// and `TryFrom<String>` enforcing strict Phase 1-3 URI grammar (`file://<abs-path>`,
+/// `env://<VAR>`, `systemd-cred://<name>`) and rejecting relative paths (`..`),
+/// malformed schemes, and raw plaintext values.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SecretRef(String);
 
 /// Canonical SHA-256 digest computed over deterministic sorted-key JSON (RFC 8785)
@@ -196,7 +202,7 @@ pub struct Route {
     pub enabled: bool,
 }
 ```
-- **Invariants:** Non-empty `methods`; canonical route precedence is strictly **Exact Host > Most-Specific Wildcard Host > Exact Path > Longest Prefix Path**; duplicate `(host_pattern, path_matcher, method)` tuples are rejected at validation; `retry_policy` forbids retries on non-idempotent methods (`POST`, `PATCH`) unless explicitly overridden; `path_rewrite` runs after policy evaluation and its output is re-canonicalized and checked against traversal/injection.
+- **Invariants:** Non-empty `methods`; canonical route precedence is strictly **Exact Host > Most-Specific Wildcard Host > Exact Path > Longest Prefix Path** with strict virtual-host isolation (once a more-specific host matches, an unmatched path returns `404` and never falls back to a wildcard host); duplicate `(host_pattern, path_matcher, method)` tuples are rejected at validation; `retry_policy` forbids retries on non-idempotent methods (`POST`, `PATCH`) unless explicitly overridden; `path_rewrite` runs after policy evaluation and its output is re-canonicalized and checked against traversal/injection.
 
 ### 3. `Upstream`
 Allowlisted backend pool with SSRF, TLS, timeout, response-bound, health-check, and circuit-breaking controls.
@@ -284,13 +290,13 @@ pub struct Listener {
 - **Invariants:** Plaintext listeners (`tls: None`) forbid cleartext `h2c` by default; `strip_untrusted_forwarded_headers` defaults to `true` regardless of whether `trusted_proxy_ids` is empty; `Listener` cannot have `ConfigOrigin::DynamicApi`.
 
 ### 5. `TrustedProxy`
-Named CIDR group defining trusted downstream proxy peers (attached per-listener via `ListenerRuntimePolicy`).
+Named CIDR group defining trusted downstream proxy peers (Domain 2 Static-only, attached per-listener via `ListenerRuntimePolicy`).
 ```rust
 pub struct TrustedProxy {
     pub id: TrustedProxyId,
     pub name: String,
     pub cidrs: Vec<IpNet>,                      // Canonicalized (IPv4-mapped IPv6 unwrapped to IPv4)
-    pub origin: ConfigOrigin,
+    pub source_path: String,                    // Domain 2 StaticFile only; DynamicApi forbidden
 }
 ```
 - **Invariants:** Non-empty `cidrs`; IPv4-mapped IPv6 (`::ffff:0:0/96`) canonicalized to IPv4 during compilation and matching; aggregate CIDR validation rejects full-space or split full-space coverage (`0.0.0.0/0`, `::/0`, `0.0.0.0/1 + 128.0.0.0/1`, `::/1 + 8000::/1`, or prefix `<= 1` unless explicitly overridden).
@@ -463,7 +469,7 @@ pub struct SecurityInvariant {
     pub created_at: Timestamp,
 }
 ```
-- **Invariants:** Compiles into a hard-enforcing invariant only when `ossyra-policy` verifies both `EnforceableProvenance` AND a sealed `TrustedContextBinding` proving all `required_context` fields originate from a cryptographically verified or `Instrumented` channel (never raw client headers).
+- **Invariants:** Compiles into a hard-enforcing invariant only when `ossyra-policy` verifies both `EnforceableProvenance` AND a sealed `TrustedContextBinding` (owned in `ossyra-policy`, non-deserializable) proving all `required_context` fields originate from a cryptographically verified or `Instrumented` channel (never raw client headers).
 
 ### 14. `IdentityContext`
 Request-scoped principal and tenant context extracted exclusively from authenticated/trusted channels.
