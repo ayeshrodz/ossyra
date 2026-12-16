@@ -1,0 +1,75 @@
+//! Configuration types for the networking spike proxy.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use rustls::{ClientConfig, ServerConfig};
+
+/// Bounds enforced on inbound HTTP request headers.
+#[derive(Clone, Copy, Debug)]
+pub struct HeaderLimits {
+    pub max_header_count: usize,
+    pub max_single_header_bytes: usize,
+    pub max_total_header_bytes: usize,
+}
+
+impl Default for HeaderLimits {
+    fn default() -> Self {
+        Self {
+            max_header_count: 64,
+            max_single_header_bytes: 8 * 1024,
+            max_total_header_bytes: 32 * 1024,
+        }
+    }
+}
+
+/// Downstream listener transport mode.
+#[derive(Clone)]
+pub enum ListenerMode {
+    /// Plaintext HTTP/1.1 only (`h2c` prior knowledge is strictly forbidden).
+    PlaintextHttp1,
+    /// TLS with ALPN negotiation (`h2` and `http/1.1`), backed by lock-free cert swap.
+    TlsAlpn(Arc<ArcSwap<ServerConfig>>),
+}
+
+impl ListenerMode {
+    /// Returns `true` if this listener terminates TLS.
+    #[must_use]
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::TlsAlpn(_))
+    }
+}
+
+/// Upstream connection target and protocol configuration.
+#[derive(Clone)]
+pub enum UpstreamTarget {
+    /// Plaintext HTTP/1.1 upstream at a loopback or resolved socket address.
+    Http1(SocketAddr),
+    /// HTTPS upstream supporting ALPN (`h2` / `http/1.1`) with explicit SNI server name.
+    HttpsAlpn {
+        addr: SocketAddr,
+        server_name: String,
+        client_config: Arc<ClientConfig>,
+    },
+}
+
+/// Top-level configuration for [`crate::SpikeProxy`].
+#[derive(Clone)]
+pub struct ProxyConfig {
+    pub listener: ListenerMode,
+    pub upstream: UpstreamTarget,
+    pub header_limits: HeaderLimits,
+}
+
+impl ProxyConfig {
+    /// Creates a proxy configuration with default header limits.
+    #[must_use]
+    pub fn new(listener: ListenerMode, upstream: UpstreamTarget) -> Self {
+        Self {
+            listener,
+            upstream,
+            header_limits: HeaderLimits::default(),
+        }
+    }
+}
