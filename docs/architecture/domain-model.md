@@ -1,33 +1,37 @@
 # Ossyra — Initial Domain Model
 
-## 3. Initial Domain Model (Section 6)
+This document defines the 16 core domain entities, provenance safety guards, canonical value primitives, and validation boundaries in `ossyra-domain`. All domain types remain strictly decoupled from HTTP framework crates (`hyper`, `axum`, `rustls`) and storage driver types (`rusqlite`).
 
-All 16 required domain entities live in `ossyra-domain`, decoupled from HTTP frameworks and SQLite row schemas.
+---
 
-### 3.1 Provenance & Compile-Time Guard Against Silent `Inferred` Enforcement
+## 1. Provenance & Compile-Time Guard Against Untrusted / `Inferred` Enforcement
 
-Per Spec Section 2.1, Ossyra must rigorously separate facts from hypotheses and guarantee that **`Inferred` attributes cannot silently become hard enforcement rules**.
+Ossyra separates directly observed facts, imported specifications, explicit operator declarations, trusted instrumentation, and inferred hypotheses. **`Inferred` and `Imported` attributes must never silently become hard enforcement rules.**
 
 ```rust
 /// Universal provenance tag carried across observations, models, events, and policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provenance {
     Observed,      // Directly observed in live edge traffic
-    Imported,      // Extracted from a supplied specification (e.g., OpenAPI)
+    Imported,      // Extracted from an imported specification (e.g., OpenAPI — untrusted/informational)
     Declared,      // Explicitly configured by the application owner/operator
-    Instrumented,  // Supplied via a trusted application integration / verified channel
+    Instrumented,  // Supplied via a trusted, authenticated application integration
     Inferred,      // Hypothesised from observations or analysis; uncertain
 }
 
-/// Proof witness required to construct ANY hard-enforcement policy or invariant.
-/// Critically, `Provenance::Inferred` has NO direct conversion into `EnforceableProvenance`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EnforceableProvenance {
+/// Sealed proof witness minted ONLY inside `ossyra-policy` after verifying lifecycle state,
+/// operator approval, and persisted AuditRecord existence.
+/// Intentionally does NOT derive `Deserialize` and exposes NO public constructors or fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforceableProvenance(EnforceableProvenanceInner);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnforceableProvenanceInner {
     Declared,
-    Imported,
     Instrumented,
-    /// An Observed or Inferred candidate may become enforceable ONLY after an explicit,
-    /// audited human approval (or explicitly configured low-risk AutomationEnvelope).
+    /// Observed, Imported, or Inferred candidates may enforce ONLY after an explicit,
+    /// audited promotion workflow (human approval is ALWAYS mandatory for Inferred and Imported;
+    /// low-risk AutomationEnvelope applies only to Declared/Observed within configured bounds).
     ExplicitlyPromoted {
         original: Provenance,
         approved_by: ActorRef,
@@ -35,72 +39,92 @@ pub enum EnforceableProvenance {
         approved_at: Timestamp,
     },
 }
+```
 
-/// Advisory actions may carry any Provenance, including Inferred.
+### 1.1 Immutable Policy Specification vs. Sealed Compiled Enforcement
+
+To preserve `PolicyVersion` immutability across `PROPOSED -> VALIDATING -> SIMULATING -> AWAITING_APPROVAL -> ACTIVE` (keeping `content_digest` and `simulation_report_id` valid after approval), `PolicyVersion` stores an immutable `PolicyActionSpec`, while `ossyra-policy` compiles a **non-deserializable, sealed `CompiledEnforcedAction`** only when compiling an approved snapshot:
+
+```rust
+/// Advisory actions may carry any Provenance, including Inferred and Imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdvisoryAction {
     ObserveOnly,
     EnhancedMonitoring { sample_rate_bps: u16 },
-    ShadowEvaluate { simulated_action: Box<HardEnforcementAction> },
+    ShadowEvaluate { simulated_action: Box<HardEnforcementActionSpec> },
     EmitSecurityEvent { category: SecurityEventCategory, severity: Severity },
 }
 
-/// Hard enforcement actions affect live request handling.
+/// Rate-limit key and bounded-state parameters (prevents cardinality DoS and eviction bypass).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RateLimitKey {
+    Global,
+    Application,
+    Route,
+    ClientIp { ipv6_prefix_len: u8 },                 // Default: 64 (valid range 32..=128)
+    TrustedIdentity,                                  // Requires authenticated IdentityContext
+    TrustedTenant,                                    // Requires authenticated IdentityContext
+    CustomHeader { name: String, max_key_bytes: u16 },// Bounded key length (default <= 128 bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RateLimitOverflowPolicy {
+    /// Default: evict expired/fully-refilled entries only (NEVER evict active/depleted buckets);
+    /// route excess distinct keys into a bounded per-route overflow bucket returning 429 when spent.
+    BoundedOverflowBucket,
+    FailClosed,
+    /// Explicit low-risk opt-in only.
+    FailOpenWithAlert,
+}
+
+/// Immutable declarative specification stored on `PolicyVersion` and hashed in `content_digest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HardEnforcementAction {
+pub enum HardEnforcementActionSpec {
     Allow,
-    Deny { status_code: u16, reason_code: String },
-    RateLimit { limit: u32, window_secs: u32, burst: u32, key: RateLimitKey },
-    TemporaryRestriction { duration_secs: u64, reason_code: String },
-    RerouteToPool { target_upstream_id: UpstreamId }, // Must be an allowlisted UpstreamId
-}
-
-/// Private-field wrapper enforcing at compile time that hard actions carry EnforceableProvenance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnforcedAction {
-    action: HardEnforcementAction,
-    authority: EnforceableProvenance,
-}
-
-impl EnforcedAction {
-    /// Compile-time barrier: callers with only `Provenance::Inferred` cannot call this
-    /// without going through an audited promotion workflow that mints `EnforceableProvenance`.
-    pub fn new(action: HardEnforcementAction, authority: EnforceableProvenance) -> Self {
-        Self { action, authority }
-    }
-
-    pub fn action(&self) -> &HardEnforcementAction { &self.action }
-    pub fn authority(&self) -> &EnforceableProvenance { &self.authority }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PolicyAction {
-    Advisory {
-        action: AdvisoryAction,
-        provenance: Provenance,
+    Deny { status_code: u16, reason_code: String, pinned_emergency: bool },
+    RateLimit {
+        limit: u32,
+        window_secs: u32,
+        burst: u32,
+        key: RateLimitKey,
+        max_tracked_keys: u32,
+        overflow_policy: RateLimitOverflowPolicy,
     },
-    Enforced(EnforcedAction),
+    TemporaryRestriction { duration_secs: u64, reason_code: String },
+    RerouteToPool { target_upstream_id: UpstreamId }, // Must reference an allowlisted UpstreamId
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyActionSpec {
+    Advisory(AdvisoryAction),
+    Enforce(HardEnforcementActionSpec),
+}
+
+/// Sealed runtime enforcement token minted ONLY by `ossyra-policy`'s compiler after
+/// verifying `lifecycle_state`, `ApprovalRecord`, `AuditRecordId`, and provenance rules.
+/// Cannot be deserialized from external DTOs or SQLite rows directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledEnforcedAction {
+    action: HardEnforcementActionSpec,
+    authority: EnforceableProvenance,
 }
 ```
 
-**Why this works:**
-- The Data Plane's `CompiledPolicyTable` enforces only `PolicyAction::Enforced(EnforcedAction)`.
-- Any intelligence proposal, anomaly detector, or passive discovery job produces `Provenance::Inferred` (or `Provenance::Observed`) and can only emit `PolicyAction::Advisory` or a `PolicyLifecycleState::Proposed` draft.
-- Converting a `Proposed` draft with `Provenance::Inferred` into an `EnforcedAction` is **impossible at compile time** without constructing `EnforceableProvenance::ExplicitlyPromoted` backed by an `AuditRecordId`.
+**Why this prevents bypasses:**
+- External API DTOs, SQLite rows, and intelligence proposals can only construct `PolicyActionSpec` on a `PolicyLifecycleState::Proposed` draft — they can **never** deserialize or forge `CompiledEnforcedAction` or `EnforceableProvenance`.
+- `Provenance::Imported` (OpenAPI) and `Provenance::Inferred` cannot compile into `CompiledEnforcedAction` without an audited human `ApprovalRecord` backed by a verified `AuditRecordId`.
 
-### 3.2 Strongly Typed Identifiers & Value Primitives
+---
 
-All entities use distinct newtype wrappers (UUIDv7 for time-ordered uniqueness) to eliminate cross-entity ID mixups and decouple from SQLite integer `ROWID`s:
+## 2. Strongly Typed Identifiers & Validated Value Primitives
+
+All 16 entities use distinct UUIDv7 newtypes (`ApplicationId`, `RouteId`, `UpstreamId`, `ListenerId`, `TrustedProxyId`, `SecurityPolicyId`, `PolicyVersionId`, `PolicyDeploymentId`, `SecurityEventId`, `IncidentId`, `ApplicationOperationId`, `ApplicationWorkflowId`, `SecurityInvariantId`, `AuditRecordId`, `SnapshotId`, `SimulationReportId`).
 
 ```rust
-// Generated via a minimal macro for each entity:
-// ApplicationId, RouteId, UpstreamId, ListenerId, TrustedProxyId,
-// SecurityPolicyId, PolicyVersionId, PolicyDeploymentId, SecurityEventId,
-// IncidentId, ApplicationOperationId, ApplicationWorkflowId,
-// SecurityInvariantId, AuditRecordId, SnapshotId, SimulationReportId
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum HttpMethod { Get, Post, Put, Patch, Delete, Head, Options, Custom(String) }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub enum HttpMethod { Get, Post, Put, Patch, Delete, Head, Options, Custom(ValidatedHttpToken) }
+// Invariant: Custom methods validate strictly against RFC 9110 `tchar` (no whitespace/CRLF/CTL)
+// and reject `CONNECT` and `TRACE` by default.
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigOrigin {
@@ -108,26 +132,38 @@ pub enum ConfigOrigin {
     DynamicApi,
 }
 
-/// Validated, canonicalized path (leading '/', normalized segments, no raw '..').
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Validated, canonicalized URI path.
+/// Intentionally does NOT derive `Deserialize`; implements custom validating `Deserialize`
+/// and `TryFrom<String>` enforcing leading '/', RFC 3986 dot-segment collapse, and rejecting
+/// root-escaping `..`, backslashes (`\`), NUL (`%00`), control chars, invalid `%` escapes,
+/// and encoded path separators (`%2f`/`%5c`) unless explicitly permitted per route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct NormalizedPath(String);
 
-/// Opaque reference to a secret managed by SecretStore (never plaintext in domain structs).
+/// Opaque typed reference to a secret managed by scoped `SecretReader` (never plaintext).
+/// Valid Phase 1-3 URI grammar: `file://<abs-path>`, `env://<VAR>`, `systemd-cred://<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SecretRef(String);
+
+/// Canonical SHA-256 digest computed over deterministic sorted-key JSON (RFC 8785)
+/// with a type-specific domain separator; verified on SQLite load (`TryFrom<*Row>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Sha256Digest([u8; 32]);
 ```
 
-### 3.3 The 16 Required Domain Entities
+---
 
-#### 1. `Application`
-Represents a registered or discovered backend service protected by Ossyra.
+## 3. The 16 Core Domain Entities
+
+### 1. `Application`
+Registered or discovered backend service protected by Ossyra.
 ```rust
 pub struct Application {
     pub id: ApplicationId,
     pub slug: String,                           // Unique URL-safe identifier
     pub display_name: String,
     pub description: Option<String>,
-    pub hosts: Vec<HostPattern>,                // Explicit virtual hosts
+    pub hosts: Vec<HostPattern>,                // Explicit virtual hosts (exact or validated *.domain)
     pub default_upstream_id: Option<UpstreamId>,
     pub metadata: BTreeMap<String, String>,
     pub origin: ConfigOrigin,
@@ -136,9 +172,9 @@ pub struct Application {
     pub updated_at: Timestamp,
 }
 ```
-- **Invariants:** Non-empty unique `slug`; at least one valid `HostPattern`; wildcard host `*` forbidden unless explicitly opted in (prevents accidental open-proxy semantics).
+- **Invariants:** Non-empty unique `slug`; at least one valid `HostPattern`; bare `*` wildcard host forbidden unless explicitly opted in.
 
-#### 2. `Route`
+### 2. `Route`
 Deterministic ingress matching rule binding host/path/method to an allowlisted `Upstream`.
 ```rust
 pub struct Route {
@@ -147,12 +183,12 @@ pub struct Route {
     pub name: String,
     pub hosts: Vec<HostPattern>,                // Inherits Application hosts if empty
     pub path_matcher: PathMatcher,              // Exact(NormalizedPath) | Prefix(NormalizedPath)
-    pub methods: BTreeSet<HttpMethod>,          // Empty rejected; explicit method allowlist
-    pub precedence_rank: u32,                   // Deterministic tie-breaker
+    pub methods: BTreeSet<HttpMethod>,          // Non-empty explicit method allowlist
     pub upstream_id: UpstreamId,
-    pub path_rewrite: Option<PathRewrite>,
+    pub path_rewrite: Option<PathRewrite>,      // Output re-validated against traversal/NUL/CRLF
+    pub allow_encoded_slashes: bool,            // Default: false (Proposed Default D-04)
     pub header_policy: HeaderPolicy,
-    pub timeouts: Option<TimeoutOverride>,
+    pub timeouts: Option<UpstreamTimeouts>,
     pub retry_policy: RetryPolicy,
     pub sensitivity: ResourceSensitivity,
     pub origin: ConfigOrigin,
@@ -160,78 +196,131 @@ pub struct Route {
     pub enabled: bool,
 }
 ```
-- **Invariants:** Non-empty `methods`; canonicalized path; deterministic route precedence (`Exact` > longer `Prefix` > `precedence_rank`); duplicate ambiguous `(host, path_matcher, method)` tuples rejected at validation; `retry_policy` forbids retries on non-idempotent methods (`POST`, `PATCH`) unless explicitly overridden by the application owner.
+- **Invariants:** Non-empty `methods`; canonical route precedence is strictly **Exact Host > Most-Specific Wildcard Host > Exact Path > Longest Prefix Path**; duplicate `(host_pattern, path_matcher, method)` tuples are rejected at validation; `retry_policy` forbids retries on non-idempotent methods (`POST`, `PATCH`) unless explicitly overridden; `path_rewrite` runs after policy evaluation and its output is re-canonicalized and checked against traversal/injection.
 
-#### 3. `Upstream`
-Allowlisted backend pool with load-balancing, health-checking, and circuit-breaking controls.
+### 3. `Upstream`
+Allowlisted backend pool with SSRF, TLS, timeout, response-bound, health-check, and circuit-breaking controls.
 ```rust
+pub struct UpstreamTimeouts {
+    pub connect_ms: u64,
+    pub tls_handshake_ms: u64,
+    pub response_header_ms: u64,
+    pub body_idle_ms: u64,                      // Streaming-safe stall timeout
+    pub pool_idle_ms: u64,
+    pub total_request_ms: Option<u64>,          // Optional hard cap; None allows large streams
+}
+
+pub struct UpstreamResponseLimits {
+    pub max_response_header_bytes: usize,       // Default e.g. 32 KiB
+    pub max_response_header_count: usize,       // Default e.g. 100
+    pub max_response_body_bytes: Option<u64>,
+}
+
+pub struct UpstreamTarget {
+    pub host: UpstreamHost,                     // LiteralIp(IpAddr) | Hostname(String)
+    pub port: u16,
+    pub scheme: UpstreamScheme,                 // Http | Https
+    pub tls_server_name: Option<String>,        // Explicit SNI/SAN target; defaults to Hostname
+    pub weight: u16,                            // >= 1
+}
+
 pub struct Upstream {
     pub id: UpstreamId,
     pub name: String,
-    pub targets: Vec<UpstreamTarget>,           // Host/IP + port, scheme (Http/Https), weight, TLS opts
+    pub targets: Vec<UpstreamTarget>,
+    pub allow_private_dns_targets: bool,        // Default: false (Proposed Default D-01)
     pub load_balancing: LoadBalancingStrategy,  // RoundRobin | WeightedRoundRobin | LeastConnections
-    pub health_check: HealthCheckConfig,        // Active probe + passive failure thresholds
+    pub health_check: HealthCheckConfig,
     pub circuit_breaker: CircuitBreakerConfig,
-    pub timeouts: UpstreamTimeouts,             // connect_ms, request_ms, idle_ms
-    pub pool_limits: ConnectionPoolLimits,      // max_idle_per_target, max_in_flight
-    pub tls_client_config: Option<UpstreamTlsConfig>, // Verify server cert = true by default
+    pub timeouts: UpstreamTimeouts,
+    pub response_limits: UpstreamResponseLimits,
+    pub pool_limits: ConnectionPoolLimits,
+    pub tls_client_config: Option<UpstreamTlsConfig>, // verify_server_cert = true by default
     pub origin: ConfigOrigin,
     pub provenance: Provenance,
 }
 ```
-- **Invariants:** Non-empty `targets`; positive weights (`>= 1`); explicit allowlisted endpoints only (no client-driven dynamic host resolution); TLS certificate verification enabled by default for HTTPS targets; subject to Bootstrap SSRF/DNS-rebinding CIDR guardrails.
+- **Invariants:** Non-empty `targets`; positive weights (`>= 1`); explicit allowlisted targets only (unconditionally rejects Ossyra's own proxy/admin bind addresses and cloud metadata `169.254.169.254` unless bootstrap override); `tls_server_name` required for HTTPS targets specified by literal IP; pool runtime identity includes `(UpstreamId, target_tls_ssrf_config_digest)`.
 
-#### 4. `Listener`
-Network ingress socket and transport-layer boundary configuration.
+### 4. `Listener`
+Split cleanly into restart-required Bootstrap socket config and hot-reloadable runtime policy.
 ```rust
-pub struct Listener {
+pub struct ListenerTimeouts {
+    pub tls_handshake_ms: u64,
+    pub header_read_ms: u64,
+    pub body_stall_ms: u64,
+    pub keepalive_idle_ms: u64,
+}
+
+pub struct ForwardedHeaderPolicy {
+    pub header_strategy: ForwardedHeaderStrategy, // Rfc7239Forwarded | XForwardedFor
+    pub max_hops: u8,                             // >= 1
+    pub strip_untrusted_forwarded_headers: bool,  // Default: true (enforced EVEN when trusted_proxy_ids is empty)
+}
+
+/// Restart-required Bootstrap configuration (Domain 1).
+pub struct ListenerBootstrapConfig {
     pub id: ListenerId,
     pub name: String,
     pub bind_addr: SocketAddr,
-    pub protocols: ListenerProtocols,           // Http1Only | Http1AndHttp2
-    pub tls: Option<ListenerTlsConfig>,         // SecretRef for key, cert source, min TLS 1.2/1.3
-    pub limits: ListenerLimits,                 // max_connections, max_header_bytes, max_body_bytes
-    pub timeouts: ListenerTimeouts,             // header_read_ms, idle_ms
-    pub trusted_proxy_ids: Vec<TrustedProxyId>,
-    pub origin: ConfigOrigin,
+    pub protocols: ListenerProtocols,           // Http1Only (default for plaintext) | Http1AndHttp2 (TLS ALPN; h2c requires explicit opt-in)
+}
+
+/// Hot-reloadable runtime configuration (Domain 2 Static only; DynamicApi forbidden).
+pub struct ListenerRuntimePolicy {
+    pub listener_id: ListenerId,
+    pub tls: Option<ListenerTlsConfig>,         // SecretRef (TlsKey scope), cert source, min TLS 1.2/1.3
+    pub limits: ListenerLimits,                 // Bounded by Bootstrap ceilings
+    pub timeouts: ListenerTimeouts,
+    pub forwarded_header_policy: ForwardedHeaderPolicy,
+    pub trusted_proxy_ids: Vec<TrustedProxyId>, // Default: empty (zero-trust)
+}
+
+pub struct Listener {
+    pub bootstrap: ListenerBootstrapConfig,
+    pub runtime: ListenerRuntimePolicy,
 }
 ```
-- **Invariants:** Bounded `max_connections`, `max_header_bytes`, and `max_body_bytes` (must not exceed Bootstrap ceilings); TLS private keys referenced solely via `SecretRef`.
+- **Invariants:** Plaintext listeners (`tls: None`) forbid cleartext `h2c` by default; `strip_untrusted_forwarded_headers` defaults to `true` regardless of whether `trusted_proxy_ids` is empty; `Listener` cannot have `ConfigOrigin::DynamicApi`.
 
-#### 5. `TrustedProxy`
-Explicit trust boundary for extracting client IP addresses from forwarded headers.
+### 5. `TrustedProxy`
+Named CIDR group defining trusted downstream proxy peers (attached per-listener via `ListenerRuntimePolicy`).
 ```rust
 pub struct TrustedProxy {
     pub id: TrustedProxyId,
     pub name: String,
-    pub cidrs: Vec<IpNet>,
-    pub header_strategy: ForwardedHeaderStrategy, // Rfc7239Forwarded | XForwardedFor
-    pub max_hops: u8,
-    pub strip_untrusted_forwarded_headers: bool,
+    pub cidrs: Vec<IpNet>,                      // Canonicalized (IPv4-mapped IPv6 unwrapped to IPv4)
     pub origin: ConfigOrigin,
 }
 ```
-- **Invariants:** Non-empty `cidrs`; `max_hops >= 1`; `0.0.0.0/0` or `::/0` rejected by default so client-supplied `Forwarded`/`X-Forwarded-For` headers are never blindly trusted (Spec Section 5.5).
+- **Invariants:** Non-empty `cidrs`; IPv4-mapped IPv6 (`::ffff:0:0/96`) canonicalized to IPv4 during compilation and matching; aggregate CIDR validation rejects full-space or split full-space coverage (`0.0.0.0/0`, `::/0`, `0.0.0.0/1 + 128.0.0.0/1`, `::/1 + 8000::/1`, or prefix `<= 1` unless explicitly overridden).
 
-#### 6. `SecurityPolicy`
-Top-level logical security policy entity tracking identity, scope, risk envelope, and active/LKG versions.
+### 6. `SecurityPolicy`
+Top-level logical security policy entity tracking identity, scope, active/canary/LKG versions, and runtime failure mode.
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyRuntimeFailureMode {
+    FailClosed,
+    FailOpenWithAlert,
+}
+
 pub struct SecurityPolicy {
     pub id: SecurityPolicyId,
     pub name: String,
     pub rationale: String,
     pub scope: PolicyScope,                     // Global | Application(ApplicationId) | Route(RouteId)
     pub active_version_id: Option<PolicyVersionId>,
+    pub canary_version_id: Option<PolicyVersionId>, // Allows simultaneous active + canary tracking
     pub last_known_good_version_id: Option<PolicyVersionId>,
     pub risk_class: RiskClass,                  // Low | Medium | High | Critical
-    pub failure_mode: PolicyFailureMode,        // FailClosed | FailOpenWithAlert | RetainLastKnownGood
+    pub runtime_failure_mode: PolicyRuntimeFailureMode, // Distinct from reload LKG invariant
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 ```
-- **Invariants:** Explicit `failure_mode` per policy category (no universal fail-open/fail-closed rule per Spec Section 11); `active_version_id` and `last_known_good_version_id` must belong to this `SecurityPolicyId`.
+- **Invariants:** Active, canary, and LKG version IDs must all belong to this `SecurityPolicyId`; reload failures unconditionally retain the last-known-good snapshot independently of `runtime_failure_mode`.
 
-#### 7. `PolicyVersion`
+### 7. `PolicyVersion`
 Immutable, versioned policy specification governed by the policy lifecycle state machine.
 ```rust
 pub struct PolicyVersion {
@@ -240,23 +329,23 @@ pub struct PolicyVersion {
     pub version: u64,                           // Strictly monotonic per policy_id
     pub schema_version: u32,
     pub lifecycle_state: PolicyLifecycleState,
-    pub conditions: PolicyConditionSet,         // Typed predicate AST (CIDR, method, headers, route, etc.)
-    pub action: PolicyAction,                   // Compile-time guard: Advisory vs EnforcedAction
+    pub conditions: PolicyConditionSet,         // Typed predicate AST
+    pub action_spec: PolicyActionSpec,          // Immutable spec hashed in content_digest
     pub priority: i32,
     pub effective_from: Option<Timestamp>,
     pub expires_at: Option<Timestamp>,
     pub provenance: Provenance,
     pub evidence: Vec<EvidenceRef>,
     pub proposed_by: ActorRef,
-    pub approval: Option<ApprovalRecord>,
+    pub approval: Option<ApprovalRecord>,       // Audited promotion; does not mutate action_spec
     pub simulation_report_id: Option<SimulationReportId>,
     pub content_digest: Sha256Digest,
     pub created_at: Timestamp,
 }
 ```
-- **Invariants:** Content fields (`conditions`, `action`, `priority`, `effective_from`, `expires_at`) are immutable once persisted (edits create `version + 1`); if both timestamps exist, `expires_at > effective_from`; hard enforcement actions require `EnforceableProvenance`.
+- **Invariants:** Specification fields (`conditions`, `action_spec`, `priority`, `effective_from`, `expires_at`) are immutable once persisted; `expires_at > effective_from` when both exist; `content_digest` is verified on SQLite load.
 
-#### 8. `PolicyDeployment`
+### 8. `PolicyDeployment`
 Auditable rollout record linking a `PolicyVersion` to a compiled runtime snapshot and rollback thresholds.
 ```rust
 pub struct PolicyDeployment {
@@ -267,16 +356,16 @@ pub struct PolicyDeployment {
     pub snapshot_id: SnapshotId,
     pub mode: DeploymentMode,                   // Shadow | Canary(CanaryScope) | Enforcing
     pub status: DeploymentStatus,               // Pending | Active | Completed | RolledBack | Failed
-    pub rollback_thresholds: Option<RollbackThresholds>, // error-rate delta, latency delta, deny-rate cap
+    pub rollback_thresholds: Option<RollbackThresholds>,
     pub deployed_by: ActorRef,
     pub deployed_at: Timestamp,
     pub concluded_at: Option<Timestamp>,
     pub rollback_reason: Option<String>,
 }
 ```
-- **Invariants:** `Canary` mode requires non-empty `CanaryScope` and explicit `rollback_thresholds`; `RolledBack` status requires `rollback_reason` and restores `previous_version_id` (or removes policy if none existed).
+- **Invariants:** `Canary` requires non-empty `CanaryScope` and explicit `rollback_thresholds`; `RolledBack` requires `rollback_reason`; startup deterministically marks any crashed `Pending` row as `Failed`.
 
-#### 9. `SecurityEvent`
+### 9. `SecurityEvent`
 Evidence-backed security observation or detection with explicit uncertainty and deduplication support.
 ```rust
 pub struct SecurityEvent {
@@ -286,22 +375,22 @@ pub struct SecurityEvent {
     pub operation_id: Option<ApplicationOperationId>,
     pub detected_at: Timestamp,
     pub last_seen_at: Timestamp,
-    pub category: SecurityEventCategory,        // RateAnomaly | Enumeration | SequenceDeviation | PolicyDeny | ...
+    pub category: SecurityEventCategory,
     pub severity: Severity,                     // Info | Low | Medium | High | Critical
     pub confidence: ConfidenceAssessment,       // score (0.0..=1.0), sample_size, coverage_notes
     pub provenance: Provenance,
-    pub evidence: Vec<EvidenceItem>,            // Structured, secret-redacted metadata only
+    pub evidence: Vec<EvidenceItem>,            // Secret- and query-string-redacted metadata only
     pub related_event_ids: Vec<SecurityEventId>,
-    pub detection_source: DetectionSource,      // DeterministicFilter | StatisticalBaseline | InvariantEngine | Intelligence
+    pub detection_source: DetectionSource,
     pub suggested_response: Option<SuggestedResponse>,
-    pub handling_state: EventHandlingState,     // New | Acknowledged | Suppressed | Investigating | Mitigated | Resolved | FalsePositive
+    pub handling_state: EventHandlingState,
     pub dedup_key: String,
     pub occurrence_count: u64,
 }
 ```
-- **Invariants:** Evidence payloads are redacted before persistence (zero secrets/tokens/raw cookies); deduplication aggregates sustained attack waves by `dedup_key` + time window rather than flooding operators with one event per request (Spec Section 5.11).
+- **Invariants:** Evidence is redacted prior to persistence; sustained attack waves aggregate via `dedup_key` + window.
 
-#### 10. `Incident`
+### 10. `Incident`
 Correlated investigation container grouping related `SecurityEvent`s, analytical notes, and proposed mitigations.
 ```rust
 pub struct Incident {
@@ -313,37 +402,36 @@ pub struct Incident {
     pub status: IncidentStatus,                 // Open | Investigating | Contained | Resolved | Dismissed
     pub event_ids: Vec<SecurityEventId>,
     pub proposed_policy_version_ids: Vec<PolicyVersionId>,
-    pub investigation_log: Vec<InvestigationEntry>, // Each entry records actor, provenance, assumptions & unknowns
+    pub investigation_log: Vec<InvestigationEntry>,
     pub opened_at: Timestamp,
     pub updated_at: Timestamp,
     pub resolved_at: Option<Timestamp>,
     pub owner: Option<ActorRef>,
 }
 ```
-- **Invariants:** Non-empty `title`; every `InvestigationEntry` distinguishes observed facts from inferred hypotheses; intelligence-generated entries never directly mutate `SecurityPolicy` state.
+- **Invariants:** Non-empty `title`; every `InvestigationEntry` distinguishes facts from hypotheses and never directly mutates policies.
 
-#### 11. `ApplicationOperation`
-Semantic API operation (e.g., `POST /payments`) bridging raw HTTP routes and OpenAPI/application models.
+### 11. `ApplicationOperation`
+Semantic API operation bridging raw HTTP routes and OpenAPI/application models.
 ```rust
 pub struct ApplicationOperation {
     pub id: ApplicationOperationId,
     pub application_id: ApplicationId,
     pub route_id: Option<RouteId>,
-    pub external_operation_id: Option<String>,  // e.g., OpenAPI operationId
+    pub external_operation_id: Option<String>,
     pub method: HttpMethod,
-    pub path_template: String,                  // e.g., "/customers/{id}"
-    pub classification: OperationClassification,// Read | Write | Auth | Payment | Export | Admin | Health | Unknown
+    pub path_template: String,
+    pub classification: OperationClassification,
     pub sensitivity: ResourceSensitivity,
-    pub declared_auth_schemes: Vec<String>,     // Informational only; NEVER treated as runtime authZ proof
+    pub declared_auth_schemes: Vec<String>,     // Informational only; NEVER runtime authZ proof
     pub tags: Vec<String>,
     pub drift_status: OperationDriftStatus,     // Matched | UndocumentedObserved | DeclaredUnseen | Changed
     pub provenance: Provenance,
     pub updated_at: Timestamp,
 }
 ```
-- **Invariants:** `declared_auth_schemes` is explicitly marked non-authoritative (Spec Section 5.8: an OpenAPI security declaration is not proof that a request is authorized).
 
-#### 12. `ApplicationWorkflow`
+### 12. `ApplicationWorkflow`
 Multi-step operational sequence model (e.g., authenticate -> create order -> calculate total -> pay).
 ```rust
 pub struct ApplicationWorkflow {
@@ -351,34 +439,34 @@ pub struct ApplicationWorkflow {
     pub application_id: ApplicationId,
     pub name: String,
     pub description: Option<String>,
-    pub steps: Vec<WorkflowStep>,               // operation_id, allowed_predecessors, optional alternatives
+    pub steps: Vec<WorkflowStep>,
     pub correlation_key: Option<CorrelationKeySpec>,
     pub provenance: Provenance,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 ```
-- **Invariants:** Every referenced `ApplicationOperationId` belongs to `application_id`; workflows with `Provenance::Observed` or `Provenance::Inferred` are strictly advisory/anomaly-detection inputs and may not block traffic without explicit `Declared` promotion (Spec Section 2.1).
+- **Invariants:** Every referenced `ApplicationOperationId` belongs to `application_id`; `Observed`/`Inferred`/`Imported` workflows are strictly advisory until explicitly declared/promoted.
 
-#### 13. `SecurityInvariant`
-Explicit application-level security property (Application Intent Firewall foundation, Spec Section 5.12).
+### 13. `SecurityInvariant`
+Explicit application-level security property (Application Intent Firewall foundation).
 ```rust
 pub struct SecurityInvariant {
     pub id: SecurityInvariantId,
     pub application_id: ApplicationId,
     pub name: String,
     pub description: String,
-    pub predicate: InvariantPredicate,          // TenantIsolation | RequiredPrecedingOp | SensitiveOpRateBound | ...
-    pub required_context: ContextRequirements,  // Which trusted Identity/Resource fields must be present
-    pub mode: InvariantMode,                    // DetectOnly | Enforce(EnforceableProvenance, TrustedContextBinding)
+    pub predicate: InvariantPredicate,
+    pub required_context: ContextRequirements,
+    pub mode: InvariantModeSpec,                // DetectOnly | EnforceRequested (compiled via sealed TrustedContextBinding)
     pub provenance: Provenance,
     pub created_at: Timestamp,
 }
 ```
-- **Invariants:** `InvariantMode::Enforce` is unconstructable unless (a) `EnforceableProvenance` is satisfied AND (b) `TrustedContextBinding` proves that all `required_context` fields are populated from a trusted source (`Instrumented` or cryptographically verified), never raw client-controlled headers (Spec Sections 1.2, 5.12).
+- **Invariants:** Compiles into a hard-enforcing invariant only when `ossyra-policy` verifies both `EnforceableProvenance` AND a sealed `TrustedContextBinding` proving all `required_context` fields originate from a cryptographically verified or `Instrumented` channel (never raw client headers).
 
-#### 14. `IdentityContext`
-Request-scoped principal and tenant context extracted only from verified/trusted channels.
+### 14. `IdentityContext`
+Request-scoped principal and tenant context extracted exclusively from authenticated/trusted channels.
 ```rust
 pub struct IdentityContext {
     pub principal_id: Option<String>,
@@ -389,9 +477,8 @@ pub struct IdentityContext {
     pub verified_at: Timestamp,
 }
 ```
-- **Invariants:** Untrusted client headers cannot instantiate a trusted `IdentityContext`; `trust_source` is always recorded alongside `provenance` so downstream evaluators know whether identity-based rate limits or invariants may fire.
 
-#### 15. `ResourceContext`
+### 15. `ResourceContext`
 Request-scoped target resource classification and ownership metadata.
 ```rust
 pub struct ResourceContext {
@@ -399,22 +486,21 @@ pub struct ResourceContext {
     pub resource_id: Option<String>,
     pub owner_tenant_id: Option<String>,
     pub owner_principal_id: Option<String>,
-    pub sensitivity: ResourceSensitivity,       // Public | Internal | Confidential | Restricted
+    pub sensitivity: ResourceSensitivity,
     pub correlation_id: Option<String>,
     pub trust_source: ContextTrustSource,
     pub provenance: Provenance,
 }
 ```
-- **Invariants:** `owner_tenant_id` / `owner_principal_id` may participate in hard `SecurityInvariant` enforcement only when `trust_source` is `InstrumentedSdk` or cryptographically verified (never inferred from URL path parsing alone).
 
-#### 16. `AuditRecord`
-Immutable, append-only record of all administrative, configuration, policy, and approval actions.
+### 16. `AuditRecord`
+Immutable, append-only, hash-chained record of all administrative, configuration, policy, and approval actions.
 ```rust
 pub struct AuditRecord {
     pub id: AuditRecordId,
     pub timestamp: Timestamp,
-    pub actor: ActorRef,                        // CliOperator | ApiPrincipal | SystemSupervisor | IntelligenceAdapter
-    pub action: AuditAction,                    // PolicyProposed | PolicyApproved | SnapshotPublished | RollbackExecuted | ...
+    pub actor: ActorRef,
+    pub action: AuditAction,
     pub target_kind: AuditTargetKind,
     pub target_id: String,
     pub scope: Option<PolicyScope>,
@@ -424,12 +510,15 @@ pub struct AuditRecord {
     pub validation_result: ValidationOutcome,
     pub deployment_result: Option<DeploymentOutcome>,
     pub metadata: BTreeMap<String, String>,     // Redacted source interface / correlation metadata
-    pub prev_record_digest: Option<Sha256Digest>, // Optional tamper-evident hash chain
+    pub prev_record_digest: Sha256Digest,       // Genesis zero-digest for row 1; mandatory chain (Proposed Default D-08)
+    pub record_digest: Sha256Digest,
 }
 ```
-- **Invariants:** Strictly append-only (no update/delete API); secrets redacted prior to persistence; cannot be disabled by intelligence integrations or dynamic configuration (Spec Section 5.15).
+- **Invariants:** Append-only (zero update/delete API); redacted prior to persistence; cannot be disabled by dynamic config or intelligence integrations.
 
-### 3.4 Entity Relationships
+---
+
+## 4. Entity Relationships & Boundary Mapping
 
 ```mermaid
 erDiagram
@@ -458,9 +547,5 @@ erDiagram
     AuditRecord ||..o{ PolicyDeployment : "audits_rollout"
 ```
 
-### 3.5 Serialization & Persistence Boundary Rules
-
-- **HTTP Management Boundary (`ossyra-admin`):** Uses explicit versioned transport DTOs (`v1::CreateRouteRequest`, `v1::PolicyResponse`) that validate wire inputs and map via `TryFrom` into `ossyra-domain` types, insulating domain invariants from API evolution.
-- **SQLite Boundary (`ossyra-storage`):** Owns private `*Row` structs (`RouteRow`, `PolicyVersionRow`). Conversion `TryFrom<*Row> for DomainEntity` re-validates invariants on read so schema drift or manual DB tampering fails loudly rather than producing invalid runtime state.
-
----
+- **HTTP Management Boundary (`ossyra-admin`):** Versioned transport DTOs (`v1::*`) validate untrusted wire input and convert via `TryFrom` into `ossyra-domain` types; external DTOs cannot instantiate `CompiledEnforcedAction` or bypass `NormalizedPath` validation.
+- **SQLite Boundary (`ossyra-storage`):** Private `*Row` structs convert via `TryFrom<*Row>` re-validating invariants, `Sha256Digest` integrity, and `AuditRecordId` referential existence on read.

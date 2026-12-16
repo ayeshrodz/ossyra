@@ -1,41 +1,61 @@
-# ADR-0003: Configuration Domains, Policy Lifecycle & Persistence Boundaries
+# ADR-0003: Configuration Domains, Policy Lifecycle, Admin Boundary & Persistence
 
-- **Status:** Proposed (Phase 0 Architecture Validation)
-- **Context:** Ossyra must clearly separate its 6 configuration domains with deterministic precedence and zero silent overrides, enforce a safe typed policy lifecycle with atomic snapshots and LKG rollback, and persist standalone state in SQLite without degrading proxy throughput or exposing secrets (Spec Sections 4.3, 5.13, 5.14, 7.1–7.4, 11).
+- **Status:** Proposed (Phase 0 Architecture Validation; Proposed Defaults for D-01..D-09 Pending Maintainer Sign-Off)
+- **Date:** 2026-12-16
+- **Deciders:** Ossyra Architecture & Core Engineering
+- **Supersedes:** None
 
-### 4.1 The 6 Configuration Domains, Precedence & Conflict Semantics
+---
+
+## 1. Context
+
+Ossyra must clearly separate its 6 configuration domains with deterministic precedence and zero silent overrides, enforce a safe typed policy lifecycle with atomic snapshots and targeted rollback, secure its local Management API from Phase 1 onward, and persist standalone state in SQLite without degrading proxy throughput or leaking secrets.
+
+---
+
+## 2. The 6 Configuration Domains, Precedence & Conflict Semantics
 
 | # | Configuration Domain | Primary Source | Mutability | Authoritative for Routing/Enforcement? |
 |---|---|---|---|---|
-| **1** | **Bootstrap Configuration** | CLI flags, env vars, `bootstrap.toml` (bind addresses, admin loopback default, SQLite path, secret backend, hard resource ceilings, SSRF CIDR deny-lists) | Startup-only (restart required) | **Hard ceiling & transport invariants** |
-| **2** | **Static Proxy Configuration** | Declarative `ossyra.toml` / `conf.d/*.toml` (`Listener` TLS refs, `TrustedProxy`, static `Application`, `Route`, `Upstream`) | Validated file reload | **Yes** (`ConfigOrigin::StaticFile`) |
+| **1** | **Bootstrap Configuration** | CLI flags, env vars, `bootstrap.toml` (listener bind addresses, admin transport/auth, SQLite path, secret backend, hard resource ceilings, SSRF policies, `intelligence.egress`) | Startup-only (restart required) | **Hard ceilings & security invariants** |
+| **2** | **Static Proxy Configuration** | Declarative `ossyra.toml` / `conf.d/*.toml` (`ListenerRuntimePolicy`, `TrustedProxy`, static `Application`, `Route`, `Upstream`) | Validated file reload | **Yes** (`ConfigOrigin::StaticFile`) |
 | **3** | **Dynamic Runtime Configuration** | Management API `/api/v1/*` & CLI, persisted in SQLite (dynamic `Application`, `Route`, `Upstream`, OpenAPI imports, expected-event annotations) | Runtime API (validated snapshot) | **Yes** (`ConfigOrigin::DynamicApi`) |
-| **4** | **Security Policies** | Typed, versioned `SecurityPolicy` / `PolicyVersion` / `PolicyDeployment` in SQLite | Policy Lifecycle state machine only | **Yes** (enforced layer only when `CANARY`/`ACTIVE` and non-inferred) |
+| **4** | **Security Policies** | Typed, versioned `SecurityPolicy` / `PolicyVersion` / `PolicyDeployment` in SQLite | Policy Lifecycle state machine only | **Yes** (enforced layer only when `CANARY`/`ACTIVE` and `EnforceableProvenance`) |
 | **5** | **Observed Application State** | Control-plane passive discovery, traffic baselines, drift detectors, inferred workflows | Continuous control-plane updates | **Never** (advisory / evidence / `PROPOSED` drafts only) |
 | **6** | **Persisted Event / Audit History** | SQLite append-only `AuditRecord`, `SecurityEvent`, `Incident`, aggregated metadata rollups | Append / retention-pruned | **Never** (read-only evidence & simulation input) |
 
-#### Exact Precedence & Explicit Conflict Rejection Rules (Zero Silent Overrides)
+### 2.1 Precedence, SSRF Ceilings & Explicit Conflict Rejection (Zero Silent Overrides)
 
 1. **Bootstrap Hard Ceilings Always Win (Reject, Never Silently Clamp):**
-   - Bootstrap defines non-overridable safety limits (`max_connections`, `max_header_bytes`, `max_body_bytes`, telemetry queue sizes, admin interface exposure defaults, SSRF blocked upstream ranges).
-   - If Domain 2, 3, or 4 specifies a value exceeding a Bootstrap ceiling (e.g., `max_body_bytes` larger than Bootstrap max, or an upstream target inside a Bootstrap-denied link-local/metadata CIDR), validation **explicitly fails with `ValidationError::ExceedsBootstrapCeiling`**. Ossyra never silently clamps or ignores the offending configuration.
+   - Bootstrap defines non-overridable limits (`max_connections`, `max_header_bytes`, `max_body_bytes`, `max_response_header_bytes`, telemetry queue sizes, admin exposure/auth rules, `intelligence.egress = "disabled" | "local_only" | "remote_allowed"` [default `"disabled"`], and SSRF policies).
+   - **SSRF Upstream Target Policy (Proposed Default D-01):**
+     - **Unconditionally blocked for ALL upstreams (static or dynamic, literal or DNS-resolved):** Ossyra's own Management API bind address/port, Ossyra's own proxy listener bind addresses/ports (prevents self-SSRF and proxy loops), unspecified (`0.0.0.0/8`, `::/128`), multicast, broadcast, and cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`) unless an explicit Bootstrap override is set.
+     - **Static literal IP upstreams (`ConfigOrigin::StaticFile`):** Explicitly written literal loopback (`127.0.0.1:<port>`, `[::1]:<port>`) and RFC1918/ULA addresses are permitted for standalone self-hosted deployments (subject to the unconditional blocks above).
+     - **Dynamic API literal IP upstreams (`ConfigOrigin::DynamicApi`):** Literal loopback (`127.0.0.0/8`, `::1/128`) is rejected by default unless explicitly enabled via Bootstrap `allow_dynamic_loopback_upstreams = true`.
+     - **DNS-resolved upstreams (Static or Dynamic):** DNS-resolved loopback, link-local/metadata, and private ranges (RFC1918, `fc00::/7`, CGNAT `100.64.0.0/10`, including IPv4-mapped IPv6 `::ffff:0:0/96`) are **blocked at connect time by default** unless per-upstream `allow_private_dns_targets = true` is explicitly configured (and permitted by Bootstrap).
+   - Any Domain 2, 3, or 4 value violating a Bootstrap ceiling fails validation explicitly with `ValidationError::ExceedsBootstrapCeiling` (never silently clamped).
 2. **Disjoint Ownership Between Domain 2 (Static) and Domain 3 (Dynamic):**
-   - Every `Application`, `Route`, `Upstream`, and `TrustedProxy` records `origin: ConfigOrigin`.
-   - **API mutation against a Static entity -> Rejected (`409 Conflict / ConfigOwnershipConflict`).** Operators cannot mutate file-managed resources via the API without first migrating ownership explicitly.
-   - **Static file reload colliding with a Dynamic entity (same ID/slug, or overlapping ambiguous `(host, path_matcher, method)`) -> Entire candidate reload rejected; LKG snapshot retained.**
-   - **Same-domain duplicates:** Ambiguous routes or duplicate slugs within Static files or within Dynamic state are rejected at validation time.
-3. **Domain 4 (Security Policies) Layers Deterministically Without Mutating Domains 2/3:**
-   - Policies attach to `Global`, `Application`, or `Route` scopes and compile into `CompiledPolicyTable` with strict evaluation order:
-     1. Bootstrap transport limits & `TrustedProxy` client IP extraction.
-     2. Compiled Security Policies ordered by `(scope_specificity_or_configured_order, explicit_priority DESC)`.
-     3. **Policy Conflict Rejection:** Two active/candidate policies on overlapping scopes and conditions with the *same `priority`* and *contradictory actions* (e.g., `Allow` vs. `Deny` for the same CIDR + route) are **rejected during `VALIDATING` with `PolicyConflictError`**.
-     4. Deterministic Route matching & allowlisted Upstream forwarding (`RerouteToPool` may reference only an existing allowlisted `UpstreamId`).
+   - Every `Application`, `Route`, `Upstream`, and `TrustedProxy` records `origin: ConfigOrigin`. `Listener` exists only in Bootstrap + Static (`ConfigOrigin::DynamicApi` is forbidden for listeners).
+   - **API mutation against a Static entity -> Rejected (`409 Conflict / ConfigOwnershipConflict`).**
+   - **Static file reload colliding with a Dynamic entity (same ID/slug, or duplicate `(host_pattern, path_matcher, method)`) -> Entire candidate reload rejected; LKG snapshot retained.**
+3. **Deterministic Request & Security-Policy Evaluation Order:**
+   Requests pass through an exact, unambiguous 6-stage pipeline:
+   1. **Transport, Framing & Identity Extraction:** Enforce listener connection/header/body bounds, validate HTTP framing & SNI-vs-`Host`/`:authority` (`421`), normalize path (rejecting `..`, `\`, `%00`, invalid `%`, and `%2f`/`%5c` by default per D-04), strip RFC 9110 hop-by-hop headers (protecting non-strippable headers), and resolve client IP via per-listener `ForwardedHeaderPolicy` / `TrustedProxy`.
+   2. **Global Pre-Routing Security Policies:** Evaluate `PolicyScope::Global` rules. **Pinned/emergency `Global` `Deny` rules always evaluate first and cannot be overridden by narrower `Application` or `Route` `Allow` rules.** Within `Global`, rules execute in `priority DESC`.
+   3. **Deterministic Route Matching:** Match `Host` then path using canonical precedence: **Exact Host > Most-Specific Wildcard Host > Exact Path > Longest Prefix Path**, then validate `HttpMethod` (`405` if route matches host+path but method is disallowed; `404` if no virtual host/route matches).
+   4. **Application- and Route-Scoped Security Policies:** Evaluate `PolicyScope::Application` then `PolicyScope::Route` policies in `priority DESC`.
+      - **Action Composition:** Orthogonal advisory actions (`ObserveOnly`, `EnhancedMonitoring`, `ShadowEvaluate`, `EmitSecurityEvent`) always compose alongside enforcement actions; `RateLimit` composes with `Allow`/`RerouteToPool`; among terminal access decisions (`Deny`, `TemporaryRestriction`, `Allow`, `RerouteToPool`), **first-match-wins** in priority order (after Step 2's pinned Global `Deny` check).
+      - **Conflict Rejection:** Two active/candidate policies on overlapping scopes and conditions with the same `priority` and contradictory terminal actions are **rejected during `VALIDATING` with `PolicyConflictError`**.
+   5. **Validated Path Rewrite:** If the matched `Route` defines `path_rewrite`, apply the rewrite and **re-validate** the resulting path against traversal (`..`), NUL, CRLF, and query/fragment injection before forwarding.
+   6. **Allowlisted Upstream Forwarding:** Forward to the matched route's allowlisted `UpstreamId` (or policy-selected allowlisted `RerouteToPool` `UpstreamId`).
 4. **Domains 5 & 6 Cannot Mutate Domains 1–4:**
-   - Observed routes, behavioral baselines, and inferred workflows never auto-create active routes or enforcement rules. They surface drift alerts and may seed `PolicyLifecycleState::Proposed` drafts that must traverse the full validation and approval pipeline.
+   - Observed routes, behavioral baselines, and inferred workflows never auto-create active routes or enforcement rules; they surface drift alerts and `PROPOSED` drafts only.
 
-### 4.2 Typed Policy Lifecycle State Machine & Rollback Invariants
+---
 
-Policies are represented strictly as **typed, versioned, declarative Rust/serde AST structures** (never executable scripts or raw text fragments).
+## 3. Typed Policy Lifecycle State Machine & Safe Rollback
+
+Policies are represented strictly as **typed, versioned, declarative Rust/serde AST structures** (never executable scripts or raw config fragments).
 
 ```mermaid
 stateDiagram-v2
@@ -44,8 +64,8 @@ stateDiagram-v2
     VALIDATING --> REJECTED : schema / conflict / ceiling / provenance failure
     VALIDATING --> SIMULATING : validation_passed
 
-    SIMULATING --> AWAITING_APPROVAL : simulation_complete (Medium/High/Critical or Inferred)
-    SIMULATING --> CANARY : low_risk_automation_envelope_matched
+    SIMULATING --> AWAITING_APPROVAL : simulation_complete (Medium/High/Critical, Inferred, or Imported)
+    SIMULATING --> CANARY : low_risk_automation_envelope_matched (Declared/Observed only)
 
     AWAITING_APPROVAL --> REJECTED : operator_rejected
     AWAITING_APPROVAL --> CANARY : operator_approved (AuditRecord)
@@ -69,62 +89,87 @@ stateDiagram-v2
     ROLLED_BACK --> [*]
 ```
 
-#### Transition Gates & Safety Invariants
+### 3.1 Transition Gates & Immutability
 
-- **`PROPOSED -> VALIDATING`:** Runs deterministic checks: schema version, condition syntax, target scope existence, Bootstrap ceiling compliance, provenance/trust-context checks (`EnforceableProvenance`), and pairwise conflict detection against the current active snapshot. Any failure transitions to `REJECTED` with structured errors and an `AuditRecord`.
-- **`VALIDATING -> SIMULATING`:** Evaluates the typed policy against retained redacted historical metadata (and optionally schedules live shadow evaluation via `PolicyAction::Advisory { ShadowEvaluate }`). Emits an immutable `SimulationReport` stating evaluated request count, projected allow/limit/deny counts, sample coverage, conflicts, and explicit unknowns (e.g., noting that payload bodies were not inspected).
-- **`SIMULATING -> AWAITING_APPROVAL` (Default Gate):** Mandatory for `Medium`, `High`, and `Critical` risk policies, and mandatory for **all** policies originating from `Provenance::Inferred` or an optional intelligence adapter.
-- **Controlled Automation Envelope (`SIMULATING -> CANARY`):** Permitted *only* for `RiskClass::Low` when an operator has explicitly configured an `AutomationEnvelope` restricting allowed actions (e.g., bounded temporary rate limit or enhanced monitoring), maximum expiry TTL, and target scopes. Intelligence providers can never modify the `AutomationEnvelope` or their own permissions (Spec Section 5.15).
-- **`CANARY -> ACTIVE` / Automatic Rollback:** Canary enforcement runs over a restricted scope (e.g., specific route or subset) while the Control Plane monitors `RollbackThresholds` (error-rate delta, unexpected deny-rate spike, p99 latency delta). A breach triggers immediate automatic transition to `ROLLED_BACK`.
-- **`PAUSED -> VALIDATING`:** Resuming a paused policy always re-runs `VALIDATING` against the *current* active snapshot to catch route/policy drift introduced while paused.
-- **`ACTIVE -> EXPIRED`:** A Control-Plane expiry supervisor watches `expires_at`, compiles a replacement snapshot without the expired policy, swaps atomically, and writes an `AuditRecord`.
-- **Last-Known-Good (LKG) & Two-Phase Atomic Activation:**
-  1. Control Plane compiles the complete candidate `CompiledRuntimeSnapshot` off the hot path.
-  2. Persists `PolicyDeployment` (`status = Pending`) + `AuditRecord` intent in SQLite.
-  3. Atomically swaps `Arc<CompiledRuntimeSnapshot>` via `SnapshotPublisher::publish()`, pushing the prior snapshot into the in-memory LKG ring buffer.
-  4. Marks `PolicyDeployment` as `Active` (or `Canary`).
-  5. **Degraded-Storage Rollback Guarantee:** Because `SnapshotPublisher` retains the last `N` (default 5) compiled `Arc<CompiledRuntimeSnapshot>` objects in memory, manual or threshold-triggered rollback completes in O(1) via `rollback_to_last_known_good()` **even if SQLite is momentarily unavailable**, with the rollback `AuditRecord` queued for durable persistence immediately thereafter.
+- **`PolicyVersion` Immutability:** `PolicyVersion` stores an immutable `PolicyActionSpec` hashed into `content_digest` (canonical sorted-key JSON / RFC 8785 with domain separator) upon creation. Approval attaches an `ApprovalRecord` + `AuditRecordId` without mutating the policy specification or breaking `content_digest`. At compilation time, `ossyra-policy` verifies `lifecycle_state`, `approval`, `AuditRecordId`, and provenance to mint a non-deserializable, crate-sealed `CompiledEnforcedAction`.
+- **Mandatory Human Approval Gate:** `AWAITING_APPROVAL` is mandatory for all `Medium`/`High`/`Critical` policies, **all `Provenance::Inferred` policies** (no `AutomationEnvelope` bypass), **all `Provenance::Imported` policies**, and all proposals from optional intelligence adapters.
+- **Controlled Automation Envelope (`SIMULATING -> CANARY`):** Permitted strictly for `RiskClass::Low` non-inferred policies matching an operator-configured `AutomationEnvelope` (bounded actions, max expiry TTL, target scope). Intelligence adapters cannot modify the `AutomationEnvelope`.
+- **`PAUSED -> VALIDATING`:** Resuming a paused policy always re-validates against the current snapshot.
 
-### 4.3 SQLite Persistence & Secret-Storage Boundaries
+### 3.2 Two-Phase Activation, Targeted Rollback & Degraded-SQLite Reconciliation
 
-#### A. SQLite Engine Configuration & Concurrency Model
-- **Connection Pragmas (Applied on Open):**
-  - `PRAGMA journal_mode = WAL;` (concurrent Control-Plane/Admin reads alongside single-writer commits)
-  - `PRAGMA synchronous = NORMAL;` (durable against process crashes in WAL mode; Bootstrap option `strict_durability = true` upgrades to `FULL`)
-  - `PRAGMA foreign_keys = ON;`
-  - `PRAGMA busy_timeout = 5000;`
-  - `PRAGMA auto_vacuum = INCREMENTAL;`
-  - `PRAGMA temp_store = MEMORY;`
-- **Single-Writer / Multi-Reader Topology:**
-  - **1 dedicated `SqliteWriter` task** owns the sole read-write SQLite connection behind a bounded `mpsc` command channel, eliminating `SQLITE_BUSY` write-lock contention.
-  - **Read-only pool (2–4 connections)** opened with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` serves Management API queries, OpenAPI lookups, and historical simulation scans without contending with writes.
-  - **No Per-Request Synchronous Writes:** The Data Plane never accesses SQLite. The Control Plane's `TelemetryConsumer` micro-batches drained records (flush every `250ms` or `500` records, whichever arrives first) into a single SQLite transaction.
+1. **Normal Activation (Two-Phase):**
+   - Compile complete candidate `CompiledRuntimeSnapshot` off the hot path.
+   - Persist `PolicyDeployment(status = Pending)` + `AuditRecord` in SQLite (if SQLite write fails, return `503` and do **not** swap live snapshot).
+   - Atomically swap via `SnapshotPublisher::publish()` (allocating monotonic `generation + 1`).
+   - Update `PolicyDeployment` to `Active` (or `Canary`).
+   - **Startup Recovery for `Pending` Crash Gap:** If Ossyra crashes between swap and marking `Active`, startup deterministically transitions any `Pending` `PolicyDeployment` to `Failed` (never silently activating an unconfirmed deployment) and writes a reconciliation `AuditRecord`.
+2. **Targeted Policy Rollback (Default):**
+   - Reverts *only* the target `SecurityPolicy` to its `previous_version_id` (or removes it if none existed) by recompiling a fresh monotonic-generation snapshot and calling `SnapshotPublisher::publish()`.
+   - **Preserves concurrent changes:** Concurrent emergency `Deny` policies, route edits, and TLS cert rotations are preserved intact. Rolling back a pinned emergency `Deny` policy requires an explicit `confirm_unpin_emergency = true` parameter and audit entry.
+3. **Degraded-SQLite Emergency Auto-Rollback Exception:**
+   - General admin mutations **Fail-Closed (`503`)** when SQLite is unavailable (never activating unaudited config changes).
+   - **Narrow Safety Exception:** Automatic canary threshold-breach rollback (or explicit operator emergency rollback) MAY proceed when SQLite is temporarily unavailable *only* by executing all three safeguards:
+     1. Synchronously emit the rollback `AuditRecord` to an independent durable structured audit log / stderr sink before swapping;
+     2. Atomically write (`write + fsync + rename`) a small local rollback-override marker file (`rollback-overrides.json`, `0600`) outside SQLite recording the rolled-back `PolicyDeploymentId`;
+     3. Invoke `SnapshotPublisher::emergency_rollback_to_snapshot(target_snapshot_id)` (restoring a verified non-canary snapshot with a new monotonic generation).
+   - On restart, startup reads `rollback-overrides.json` before compiling Generation 1 so a rolled-back canary **cannot silently re-activate** from stale SQLite rows, reconciles SQLite once writable, and persists the durable `AuditRecord`.
 
-#### B. Schema Versioning & Migrations
-- Embedded, forward-only, SHA-256 checksummed SQL migrations tracked in `schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)`.
-- Applied inside exclusive transactions during startup prior to compiling Generation 1.
-- Startup refuses to proceed if an applied migration checksum mismatches or if the database schema version exceeds the binary's known version (preventing silent corruption on binary downgrade).
+---
 
-#### C. Retention, Storage Limits, Backup & Future PostgreSQL Path
-- **Per-Class Retention & Hard Disk Budgets (Bounded by Bootstrap Ceilings):**
-  - *Traffic rollups & metadata summaries:* Short TTL (default 14 days) + hard database size ceiling (default `1 GiB`).
-  - *Security events & incidents:* Medium TTL (default 90 days) with resolved-event compaction.
-  - *Audit records & policy versions:* Long retention (default 365 days), exempt from aggressive telemetry eviction; requires explicit operator export/archive before purge.
-- **Non-Disruptive Cleanup:** Periodic background job runs bounded `DELETE ... LIMIT 1000` batches followed by `PRAGMA incremental_vacuum(200)` and passive WAL checkpoints (`PRAGMA wal_checkpoint(PASSIVE)`) so maintenance never stalls writers or readers.
-- **Safe Online Backup & Restore:** CLI commands (`ossyra backup`, `ossyra restore`) use SQLite's Online Backup API / `VACUUM INTO` rather than raw file copies of live `-wal`/`-shm` files.
-- **PostgreSQL Evolution (Spec Section 7.3):** `ossyra-storage` defines async repository traits (`ApplicationRepo`, `RouteRepo`, `PolicyRepo`, `EventRepo`, `AuditRepo`) returning `ossyra-domain` types, enabling a future PostgreSQL implementation with zero changes to `ossyra-policy`, `ossyra-controlplane`, or `ossyra-admin`.
+## 4. Local Management API & `/metrics` Security Boundary (`ossyra-admin`, Proposed Default D-02)
 
-#### D. Secret-Storage Boundary
-- **Hard Prohibition:** Plaintext TLS private keys, intelligence-provider API keys, admin signing keys, and upstream client secrets are **never** stored in `ossyra.toml`, ordinary SQLite settings tables, telemetry records, or logs (Spec Sections 5.9, 7.1).
-- **`SecretStore` Trait & Implementations:**
-  ```rust
-  #[async_trait]
-  pub trait SecretStore: Send + Sync {
-      async fn get(&self, secret_ref: &SecretRef) -> Result<ZeroizingSecret, SecretError>;
-      async fn put(&self, secret_ref: &SecretRef, value: ZeroizingSecret) -> Result<(), SecretError>;
-      async fn delete(&self, secret_ref: &SecretRef) -> Result<(), SecretError>;
-  }
-  ```
-  1. **OS Secret Store (Preferred on desktop/workstation):** Linux Secret Service / kernel keyring, macOS Keychain.
-  2. **Encrypted Local Vault (Preferred on headless Linux servers):** Authenticated encryption (`XChaCha20-Poly1305` or `AES-256-GCM`) in `secrets.enc` with master key supplied via `systemd` `CREDENTIALS_DIRECTORY`, restricted `0600` keyfile, or dedicated bootstrap environment variable.
-- **In-Memory & Log Hygiene:** Secrets in memory are wrapped in `ZeroizingSecret` (zeroized on drop; custom `Debug` prints `"[REDACTED]"`; `Serialize` intentionally omitted). Intelligence adapters never receive raw secret store write permissions (Spec Section 5.15).
+- **Transport & Exposure Defaults:**
+  - Default on Linux/macOS: Unix Domain Socket (`0600` permissions, peer UID verified via `SO_PEERCRED`) **or** loopback HTTP (`127.0.0.1` / `::1`) with a mandatory auto-generated high-entropy bearer token stored in a `0600` file (zero unauthenticated mode).
+  - Remote (non-loopback) binding refuses startup unless **both** TLS and strong authentication are explicitly configured.
+- **AuthN / AuthZ & Anti-CSRF / Anti-DNS-Rebinding:**
+  - Constant-time bearer token verification (`subtle::ConstantTimeEq`).
+  - Explicit least-privilege scopes: `system:read`, `config:write`, `policy:propose`, `policy:approve`, `policy:rollback`, `audit:read`.
+  - Admin HTTP listener validates `Host` header strictly against configured loopback/admin hostnames, requires `Authorization` + `Content-Type: application/json` for mutations, sends zero permissive CORS headers by default, and enforces connection, body-size, and auth-failure rate limits.
+- **Prometheus `/metrics` Placement:** Exposed strictly on the authenticated Management API (`/api/v1/metrics`) or an explicitly configured loopback-only metrics listener; **forbidden** on public proxy listeners.
+
+---
+
+## 5. SQLite Persistence & Scoped Secret-Storage Boundaries (`ossyra-storage`)
+
+### 5.1 SQLite Engine & Concurrency Model
+
+- **Pragmas on Open:** `journal_mode = WAL`, `synchronous = NORMAL` (optional `FULL` via Bootstrap `strict_durability = true`), `foreign_keys = ON`, `busy_timeout = 5000`, `auto_vacuum = INCREMENTAL`, `temp_store = MEMORY`. Enforce `0600` DB file / `0700` data directory permissions (warn or refuse per Bootstrap policy if group/world-accessible).
+- **Single-Writer / Multi-Reader Topology:** 1 dedicated `SqliteWriter` task behind a bounded `mpsc` command channel + 2–4 read-only connections (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`).
+- **No Per-Request Synchronous Writes:** `TelemetryConsumer` micro-batches drained records (flush every `250ms` or `500` records) in a single transaction.
+- **Migrations & Integrity:** Embedded forward-only SHA-256 checksummed SQL migrations tracked in `schema_migrations`; startup refuses mismatched checksums or unknown newer schema versions. `TryFrom<*Row>` re-validates domain invariants and canonical `Sha256Digest` on load.
+- **Audit Hash-Chaining (Proposed Default D-08):** Enable `prev_record_digest` SHA-256 hash-chaining across `AuditRecord` rows from the initial SQLite schema (append-only; zero delete/update API endpoints).
+- **Retention & Online Backup:** Per-class TTLs (traffic rollups 14d + 1 GiB cap; events/incidents 90d; audit/policy versions 365d), bounded chunked deletion (`LIMIT 1000`) + `incremental_vacuum`, and online backup via SQLite Backup API / `VACUUM INTO` (`ossyra backup` / `ossyra restore`).
+- **PostgreSQL Evolution:** `ossyra-storage` exposes async repository traits returning `ossyra-domain` types so PostgreSQL can be added later without changing upper crates.
+
+### 5.2 Scoped Secret-Storage Boundary (Proposed Default D-06)
+
+Plaintext TLS private keys, admin tokens, and provider API keys are **never** stored in `ossyra.toml`, SQLite settings tables, telemetry records, or logs.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretScope {
+    TlsKey,
+    AdminAuth,
+    ProviderApiKey,
+}
+
+/// Least-privilege read interface parameterized/restricted to an explicit SecretScope.
+#[async_trait]
+pub trait SecretReader: Send + Sync {
+    fn allowed_scope(&self) -> SecretScope;
+    async fn get(&self, secret_ref: &SecretRef) -> Result<ZeroizingSecret, SecretError>;
+}
+
+/// Separate write interface granted ONLY to explicit admin/CLI secret management paths
+/// (never granted to Data Plane or Intelligence Adapters).
+#[async_trait]
+pub trait SecretWriter: Send + Sync {
+    async fn put(&self, scope: SecretScope, secret_ref: &SecretRef, value: ZeroizingSecret) -> Result<(), SecretError>;
+    async fn delete(&self, scope: SecretScope, secret_ref: &SecretRef) -> Result<(), SecretError>;
+}
+```
+
+**Phased Secret Backend Roadmap:**
+- **Phase 1–3 (Standalone MVP):** `SecretRef` URI schemes `file://<path>` (enforcing `0600` owner-only permissions on Unix; refuses startup/reload if group/world-readable), `env://<VAR>`, and `systemd-cred://<name>` (`CREDENTIALS_DIRECTORY`). In-memory values wrapped in `ZeroizingSecret` (`zeroize` on drop, `Debug` prints `"[REDACTED]"`, `Serialize` intentionally omitted).
+- **Phase 6+ (Provider API Keys):** Add OS keyring (`Secret Service` / macOS Keychain) and optional encrypted local vault implementations behind the exact same `SecretReader` / `SecretWriter` traits without changing domain or control-plane code.
