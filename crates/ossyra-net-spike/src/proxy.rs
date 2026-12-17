@@ -28,6 +28,7 @@ use crate::http_hygiene::{
     RawH1Framing, sanitize_response_headers, scan_h1_bytes_incremental,
     validate_and_sanitize_request, validate_raw_h1_head, validate_raw_h1_trailers,
 };
+use crate::tls::{ConnectionContext, canonicalize_hostname, validate_sni_host_match};
 use crate::transport::{BoxBody, HyperUpstreamTransport, UpstreamTransport};
 
 /// Running spike proxy handle bound to a loopback ephemeral port.
@@ -95,18 +96,25 @@ impl SpikeProxy {
                         let tls_timeout = config.tls_handshake_timeout;
                         let head_timeout = config.h1_head_read_timeout;
                         let h2_max_streams = config.h2_max_concurrent_streams;
+                        let require_sni = config.require_sni;
                         let is_tls = mode.is_tls();
                         let conn_transport = Arc::clone(&transport);
                         let conn_cancel = accept_cancel.clone();
                         accept_tracker.spawn(async move {
                             match mode {
                                 ListenerMode::PlaintextHttp1 => {
+                                    let conn_ctx = ConnectionContext {
+                                        peer_addr: peer,
+                                        tls_sni: None,
+                                        tls_version: None,
+                                    };
                                     serve_strict_h1(
                                         stream,
                                         limits,
                                         head_timeout,
                                         is_tls,
-                                        peer.ip(),
+                                        require_sni,
+                                        conn_ctx,
                                         conn_transport,
                                         conn_cancel,
                                     )
@@ -123,17 +131,27 @@ impl SpikeProxy {
                                             }
                                         }
                                     };
-                                    if tls_stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]) {
+                                    let (_, server_conn) = tls_stream.get_ref();
+                                    let conn_ctx = ConnectionContext {
+                                        peer_addr: peer,
+                                        tls_sni: server_conn
+                                            .server_name()
+                                            .and_then(canonicalize_hostname),
+                                        tls_version: server_conn.protocol_version(),
+                                    };
+                                    if server_conn.alpn_protocol() == Some(&b"h2"[..]) {
                                         // Strictly serve HTTP/2 when ALPN negotiates `h2`; never fall back to HTTP/1.1.
                                         let io = TokioIo::new(tls_stream);
                                         let svc = service_fn(move |req: Request<Incoming>| {
                                             let t = Arc::clone(&conn_transport);
+                                            let ctx = conn_ctx.clone();
                                             async move {
                                                 Ok::<_, Infallible>(
                                                     handle_request(
                                                         req,
                                                         is_tls,
-                                                        peer.ip(),
+                                                        require_sni,
+                                                        ctx,
                                                         limits,
                                                         t,
                                                         None,
@@ -160,7 +178,8 @@ impl SpikeProxy {
                                             limits,
                                             head_timeout,
                                             is_tls,
-                                            peer.ip(),
+                                            require_sni,
+                                            conn_ctx,
                                             conn_transport,
                                             conn_cancel,
                                         )
@@ -185,15 +204,29 @@ impl SpikeProxy {
 async fn handle_request<T: UpstreamTransport>(
     mut req: Request<Incoming>,
     is_tls: bool,
-    peer_ip: IpAddr,
+    require_sni: bool,
+    conn_ctx: ConnectionContext,
     limits: HeaderLimits,
     transport: Arc<T>,
     h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
 ) -> Response<BoxBody> {
     let downstream_version = req.version();
 
-    if let Err(err) = validate_and_sanitize_request(&mut req, is_tls, Some(peer_ip), limits) {
+    if let Err(err) =
+        validate_and_sanitize_request(&mut req, is_tls, Some(conn_ctx.peer_addr.ip()), limits)
+    {
         return reject_response(err.status_code(), downstream_version);
+    }
+
+    if is_tls {
+        let effective_host = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if let Err(status) = validate_sni_host_match(&conn_ctx, effective_host, require_sni) {
+            return reject_response(status, downstream_version);
+        }
     }
 
     let boxed_req = req.map(BodyExt::boxed_unsync);
@@ -233,12 +266,14 @@ fn reject_response(status: StatusCode, downstream_version: Version) -> Response<
         .expect("valid rejection response")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_strict_h1<IO, T>(
     stream: IO,
     limits: HeaderLimits,
     head_timeout: Duration,
     is_tls: bool,
-    peer_ip: IpAddr,
+    require_sni: bool,
+    conn_ctx: ConnectionContext,
     transport: Arc<T>,
     cancel: CancellationToken,
 ) where
@@ -262,8 +297,11 @@ async fn serve_strict_h1<IO, T>(
     let svc = service_fn(move |req: Request<Incoming>| {
         let t = Arc::clone(&transport);
         let r = Arc::clone(&svc_rejected);
+        let ctx = conn_ctx.clone();
         async move {
-            Ok::<_, Infallible>(handle_request(req, is_tls, peer_ip, limits, t, Some(r)).await)
+            Ok::<_, Infallible>(
+                handle_request(req, is_tls, require_sni, ctx, limits, t, Some(r)).await,
+            )
         }
     });
 

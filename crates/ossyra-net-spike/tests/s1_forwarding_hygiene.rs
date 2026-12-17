@@ -1122,3 +1122,41 @@ async fn s1_idle_0_byte_h1_connection_times_out_with_408() {
     proxy.shutdown().await;
     upstream.shutdown().await;
 }
+
+#[tokio::test]
+async fn s1_valid_non_empty_h1_chunked_trailer_followed_by_keep_alive_request_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let proxy = SpikeProxy::start(ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    ))
+    .await
+    .expect("start proxy");
+
+    let wire = concat!(
+        "POST /chunk-trailer HTTP/1.1\r\nHost: ka.ossyra.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "4\r\ndata\r\n0\r\nX-Digest: ok\r\n\r\n",
+        "GET /after-trailer HTTP/1.1\r\nHost: ka.ossyra.test\r\nConnection: close\r\n\r\n",
+    );
+    let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
+    s.write_all(wire.as_bytes()).await.expect("write");
+    let mut out = Vec::new();
+    tokio::time::timeout(READ_TIMEOUT, s.read_to_end(&mut out))
+        .await
+        .expect("timeout")
+        .expect("read");
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(
+        text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "valid non-empty chunked trailer + keep-alive Req #2 must succeed, got: {text:?}"
+    );
+    assert_eq!(upstream.captured_requests().len(), 2);
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
+}
