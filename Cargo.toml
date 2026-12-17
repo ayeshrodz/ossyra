@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ossyra-domain",
     "crates/ossyra-test-harness",
     "crates/ossyra-net-spike",
 ]
@@ -26,8 +27,11 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
+subtle = "2"
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -35,3 +39,5 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 tokio-util = { version = "0.7", features = ["rt"] }
 tower-service = "0.3"
 tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v7"] }
+zeroize = { version = "1", features = ["derive"] }
