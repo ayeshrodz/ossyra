@@ -18,27 +18,50 @@ pub struct ConnectionContext {
     pub tls_version: Option<ProtocolVersion>,
 }
 
-/// Canonicalizes a hostname or `Host`/`:authority` value by stripping an optional `:port`,
-/// lowercasing ASCII characters, and stripping a single trailing FQDN `.` if present.
+/// Canonicalizes a hostname or `Host`/`:authority` value by strictly validating bracketed
+/// IPv6 literals or hostnames with an optional `u16` `:port`, lowercasing ASCII characters,
+/// and stripping a single trailing FQDN `.` if present.
 #[must_use]
 pub fn canonicalize_hostname(host_or_authority: &str) -> Option<String> {
-    let trimmed = host_or_authority.trim();
-    if trimmed.is_empty() {
+    if host_or_authority.is_empty()
+        || host_or_authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return None;
     }
 
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        let end = rest.find(']')?;
-        &rest[..end]
-    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
-        if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            h
-        } else {
-            trimmed
+    if let Some(rest) = host_or_authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if !is_valid_u16_port(port_str) {
+                return None;
+            }
         }
+        let ipv6: std::net::Ipv6Addr = inside.parse().ok()?;
+        return Some(ipv6.to_string());
+    }
+
+    if host_or_authority
+        .bytes()
+        .any(|b| matches!(b, b'[' | b']' | b'@' | b'/' | b'\\'))
+    {
+        return None;
+    }
+
+    let host = if let Some((h, port_str)) = host_or_authority.split_once(':') {
+        if port_str.contains(':') || !is_valid_u16_port(port_str) {
+            return None;
+        }
+        h
     } else {
-        trimmed
+        host_or_authority
     };
+
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
 
     let lower = host.to_ascii_lowercase();
     let stripped = lower.strip_suffix('.').unwrap_or(&lower);
@@ -46,6 +69,10 @@ pub fn canonicalize_hostname(host_or_authority: &str) -> Option<String> {
         return None;
     }
     Some(stripped.to_owned())
+}
+
+fn is_valid_u16_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 /// Validates that the request's effective host matches the TLS handshake SNI.
@@ -134,14 +161,38 @@ impl ResolvesServerCert for TlsCertStore {
     }
 }
 
-/// Converts DER chain and private key into a `rustls::sign::CertifiedKey` using `aws-lc-rs`.
+/// Converts and pre-validates a DER certificate chain and private key into a
+/// `rustls::sign::CertifiedKey` using `aws-lc-rs`, rejecting empty chains, corrupt DER,
+/// and mismatched cert/key pairs fail-closed.
 pub fn certified_key_from_der(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<CertifiedKey>, rustls::Error> {
+    if chain.is_empty() {
+        return Err(rustls::Error::General(
+            "certificate chain must not be empty".to_owned(),
+        ));
+    }
     let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let signing_key = provider.key_provider.load_private_key(key)?;
-    Ok(Arc::new(CertifiedKey::new(chain, signing_key)))
+    let certified = CertifiedKey::from_der(chain, key, &provider)?;
+    certified.keys_match()?;
+    Ok(Arc::new(certified))
+}
+
+/// Atomically rotates the certificate in `store` and swaps a fresh `ServerConfig` into
+/// `listener_cfg` so pre-rotation TLS session tickets/caches cannot resume against the old cert.
+pub fn rotate_server_config(
+    listener_cfg: &ArcSwap<ServerConfig>,
+    store: &Arc<TlsCertStore>,
+    alpn: &[&[u8]],
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<(), rustls::Error> {
+    let certified = certified_key_from_der(chain, key)?;
+    store.rotate(certified);
+    let fresh_cfg = store.server_config(alpn)?;
+    listener_cfg.store(fresh_cfg);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -161,6 +212,34 @@ mod tests {
         assert_eq!(canonicalize_hostname("[::1]:443").as_deref(), Some("::1"));
         assert_eq!(canonicalize_hostname("double.."), None);
         assert_eq!(canonicalize_hostname(""), None);
+    }
+
+    #[test]
+    fn canonicalize_hostname_rejects_malformed_brackets_ports_and_chars() {
+        for bad in [
+            "[localhost].evil.com",
+            "[localhost]:abc",
+            "[localhost]",
+            "[::1]trailing",
+            "[::1]:99999",
+            "[::1]:+443",
+            "localhost:99999",
+            "localhost:abc",
+            "localhost:+443",
+            "localhost:80:80",
+            "user@localhost",
+            "local/host",
+            "local\\host",
+            "local host",
+            ".leading.dot",
+            "a..b.test",
+        ] {
+            assert_eq!(
+                canonicalize_hostname(bad),
+                None,
+                "malformed host '{bad}' must return None"
+            );
+        }
     }
 
     #[test]

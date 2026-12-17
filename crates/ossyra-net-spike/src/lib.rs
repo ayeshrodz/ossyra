@@ -16,6 +16,6 @@ pub use ssrf::{
 };
 pub use tls::{
     ConnectionContext, TlsCertStore, canonicalize_hostname, certified_key_from_der,
-    validate_sni_host_match,
+    rotate_server_config, validate_sni_host_match,
 };
 pub use transport::{BoxBody, HyperUpstreamTransport, TransportError, UpstreamTransport};

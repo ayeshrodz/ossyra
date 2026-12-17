@@ -272,3 +272,78 @@ async fn s6_dns_pinned_rejects_mismatched_tls_server_name_san() {
     proxy.shutdown().await;
     upstream.shutdown().await;
 }
+
+#[tokio::test]
+async fn s6_dns_pinned_blocks_self_ssrf_exact_and_wildcard_listener_end_to_end() {
+    use std::net::SocketAddr;
+
+    let pki = TestTlsPki::shared();
+    let upstream_tls = pki
+        .leaf_a
+        .server_config(&[b"h2", b"http/1.1"])
+        .expect("upstream tls cfg");
+    let upstream = TestUpstream::start(TestUpstreamConfig {
+        protocol: Protocol::TlsAlpn(upstream_tls),
+        stream_mode: StreamMode::Echo,
+        ..Default::default()
+    })
+    .await
+    .expect("start upstream");
+
+    let target_port = upstream.addr().port();
+
+    for (label, self_listener) in [
+        ("exact self listener", upstream.addr()),
+        (
+            "wildcard 0.0.0.0:P self listener",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target_port),
+        ),
+    ] {
+        let mock_dns = MockDnsResolver::new();
+        mock_dns.insert("self.internal", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        // Even with bootstrap loopback allowlist enabled, self-SSRF MUST fail closed (502).
+        let mut policy = SsrfPolicy::default();
+        policy.self_listeners.push(self_listener);
+        policy
+            .bootstrap_allowed_loopback_cidrs
+            .push(IpCidr::v4(Ipv4Addr::LOCALHOST, 32).expect("cidr"));
+
+        let client_tls = pki
+            .client_config(&[b"h2", b"http/1.1"])
+            .expect("client tls cfg");
+        let proxy = SpikeProxy::start(ProxyConfig::new(
+            ListenerMode::PlaintextHttp1,
+            UpstreamTarget::HttpsDnsPinned {
+                host: "self.internal".to_owned(),
+                port: target_port,
+                tls_server_name: "svc.ossyra.test".to_owned(),
+                client_config: client_tls,
+                resolver: Arc::new(HarnessDnsAdapter(mock_dns)),
+                ssrf_policy: Arc::new(policy),
+            },
+        ))
+        .await
+        .expect("start proxy");
+
+        let wire = b"GET /self-ssrf HTTP/1.1\r\nHost: public.example\r\nConnection: close\r\n\r\n";
+        let resp = RawHttpClient::send_tcp(proxy.addr(), wire, READ_TIMEOUT)
+            .await
+            .unwrap_or_else(|e| panic!("case '{label}' io error: {e}"));
+
+        assert_eq!(
+            resp.status_code,
+            Some(502),
+            "case '{label}' must block self-SSRF with 502"
+        );
+        assert!(resp.body.is_empty());
+
+        proxy.shutdown().await;
+    }
+
+    assert!(
+        upstream.captured_requests().is_empty(),
+        "0 requests must reach self-SSRF target"
+    );
+    upstream.shutdown().await;
+}
