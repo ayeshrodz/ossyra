@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ossyra-domain",
+    "crates/ossyra-storage",
     "crates/ossyra-telemetry",
     "crates/ossyra-test-harness",
     "crates/ossyra-net-spike",
@@ -25,7 +26,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "logging", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "tokio"] }
+ossyra-domain = { path = "crates/ossyra-domain", version = "0.0.0" }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
