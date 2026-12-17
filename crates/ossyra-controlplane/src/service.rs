@@ -7,11 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ossyra_domain::{
-    ActorRef, Application, ApplicationId, ApprovalRecord, AuditRecordId, BootstrapConfig,
-    ConfigOrigin, HardEnforcementActionSpec, IntelligenceEgressMode, PolicyActionSpec,
-    PolicyLifecycleState, PolicyVersion, PolicyVersionId, Route, RouteId, SecurityPolicy,
-    SecurityPolicyId, StagedTlsBundle, TelemetryDropSummary, Timestamp, TlsReloader, Upstream,
-    UpstreamId,
+    ActorRef, Application, ApplicationId, ApprovalRecord, BootstrapConfig, ConfigOrigin,
+    HardEnforcementActionSpec, IntelligenceEgressMode, PolicyActionSpec, PolicyLifecycleState,
+    PolicyVersion, PolicyVersionId, Provenance, Route, RouteId, SecurityPolicy, SecurityPolicyId,
+    TelemetryDropSummary, Timestamp, TlsReloader, Upstream, UpstreamId,
 };
 use ossyra_policy::{
     PolicyLifecycleError, SnapshotMetadata, SnapshotPublisher, SnapshotReader, TransitionContext,
@@ -26,12 +25,10 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::compiler::{
-    CompileAndPublishRequest, CompilerError, ControlPlaneCompiler, compile_and_publish_with_tls,
-};
+use crate::compiler::{CompilerError, ControlPlaneCompiler, commit_tls_bundles, stage_tls_bundles};
 use crate::config_loader::{
     ConfigError, StaticProxyConfig, check_external_intelligence_egress, validate_and_merge_config,
-    validate_intelligence_egress_mutation,
+    validate_intelligence_egress_mutation, validate_listener_bootstrap_immutability,
 };
 
 const DEFAULT_LKG_HISTORY: usize = 8;
@@ -58,6 +55,8 @@ pub enum ControlPlaneError {
     PinnedEmergencyRollbackRequiresConfirmation { policy_id: SecurityPolicyId },
     #[error("policy '{policy_id}' has no active or canary version to roll back")]
     NothingToRollback { policy_id: SecurityPolicyId },
+    #[error("invalid policy lifecycle operation: {0}")]
+    InvalidPolicyMutation(&'static str),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 }
@@ -148,29 +147,14 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (active_policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         // Stage initial TLS bundles before compiling Generation 1.
-        let mut staged_bundles: Vec<StagedTlsBundle> = Vec::new();
-        if let Some(reloader) = &tls_reloader {
-            for listener in &inventory.listeners {
-                if let Some(tls_cfg) = &listener.runtime.tls {
-                    let staged = reloader
-                        .stage_and_validate(
-                            listener.bootstrap.id,
-                            &tls_cfg.cert_ref,
-                            &tls_cfg.key_ref,
-                        )
-                        .map_err(CompilerError::from)?;
-                    staged_bundles.push(staged);
-                }
-            }
-        }
+        let staged_bundles = stage_tls_bundles(&inventory.listeners, tls_reloader.as_ref())?;
 
         let initial_snapshot = ControlPlaneCompiler::compile(
             inventory,
             active_policies,
-            &audit_ids,
+            &storage,
             is_canary,
             1,
             now_timestamp(),
@@ -182,11 +166,7 @@ impl ControlPlaneService {
         ));
         health_view.set_snapshot_generation(1);
 
-        if let Some(reloader) = &tls_reloader {
-            for staged in staged_bundles {
-                reloader.commit(staged);
-            }
-        }
+        commit_tls_bundles(staged_bundles, tls_reloader.as_ref());
 
         Ok(Self {
             bootstrap,
@@ -234,13 +214,21 @@ impl ControlPlaneService {
         Ok(check_external_intelligence_egress(&self.bootstrap)?)
     }
 
-    /// Reloads static proxy configuration with two-phase TLS validation and atomic snapshot swap.
+    /// Reloads static proxy configuration with listener bootstrap immutability validation,
+    /// two-phase TLS staging, fail-closed audit append BEFORE snapshot publication, and atomic swap.
     pub fn reload_static_config(
         &self,
         actor: &ActorRef,
         new_static: StaticProxyConfig,
     ) -> Result<SnapshotMetadata, ControlPlaneError> {
         let _tx = self.tx_lock.lock().expect("tx_lock poisoned");
+        let current_static = self
+            .static_config
+            .lock()
+            .expect("static_config lock poisoned")
+            .clone();
+        validate_listener_bootstrap_immutability(&current_static.listeners, &new_static.listeners)?;
+
         let mut storage = self.storage.lock().expect("storage lock poisoned");
         let dyn_apps = storage.list_applications()?;
         let dyn_routes = storage.list_routes()?;
@@ -254,39 +242,45 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
-        let published = compile_and_publish_with_tls(
-            CompileAndPublishRequest {
-                bootstrap: &self.bootstrap,
-                inventory,
-                policies,
-                existing_audit_ids: &audit_ids,
-                is_canary,
-                compiled_at: now_timestamp(),
-                tls_reloader: self.tls_reloader.as_ref(),
-            },
-            &self.publisher,
-            &self.health_view,
+        // Fail-closed order (HIGH-03):
+        // 1. Stage TLS bundles (dropped uncommitted on any subsequent error)
+        // 2. Compile candidate snapshot
+        // 3. Append 'config.static.reload' audit record
+        // 4. Publish snapshot, update static_config, and update health view
+        // 5. Commit staged TLS bundles
+        let staged_bundles = stage_tls_bundles(&inventory.listeners, self.tls_reloader.as_ref())?;
+        let compiled = ControlPlaneCompiler::compile(
+            inventory,
+            policies,
+            &*storage,
+            is_canary,
+            0,
+            now_timestamp(),
         )?;
 
-        *self
-            .static_config
-            .lock()
-            .expect("static_config lock poisoned") = new_static;
-
+        let candidate_snapshot_id = compiled.metadata.snapshot_id;
         storage.append_audit_record(&NewAuditEntry {
             actor: actor.clone(),
             action: "config.static.reload".to_owned(),
             target_kind: "static_config".to_owned(),
-            target_id: format!("gen-{}", published.metadata.generation),
+            target_id: candidate_snapshot_id.to_string(),
             timestamp: now_timestamp(),
             payload_json: serde_json::json!({
-                "snapshot_id": published.metadata.snapshot_id.to_string(),
-                "generation": published.metadata.generation,
+                "snapshot_id": candidate_snapshot_id.to_string(),
+                "digest": compiled.metadata.digest.to_string(),
             })
             .to_string(),
         })?;
+
+        let published = self.publisher.publish(compiled);
+        *self
+            .static_config
+            .lock()
+            .expect("static_config lock poisoned") = new_static;
+        self.health_view
+            .set_snapshot_generation(published.metadata.generation);
+        commit_tls_bundles(staged_bundles, self.tls_reloader.as_ref());
 
         Ok(published.metadata.clone())
     }
@@ -335,13 +329,12 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         // Compile candidate snapshot BEFORE persisting to SQLite so invalid state never mutates DB or LKG.
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -404,12 +397,11 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -475,12 +467,11 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -542,12 +533,11 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -609,12 +599,11 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -681,12 +670,11 @@ impl ControlPlaneService {
             &dyn_upstreams,
         )?;
         let (policies, is_canary) = collect_enforceable_policies(&storage)?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             is_canary,
             0,
             now_timestamp(),
@@ -709,6 +697,10 @@ impl ControlPlaneService {
     }
 
     /// Proposes a new [`SecurityPolicy`] and initial [`PolicyVersion`] (`Proposed`).
+    ///
+    /// Enforces `version.policy_id == policy.id`, `version.lifecycle_state == Proposed`,
+    /// `version.approval.is_none()`, and all live version pointers on `policy` are `None`.
+    /// Refuses overwriting an existing [`SecurityPolicy`] that already has live pointers.
     pub fn propose_policy(
         &self,
         actor: &ActorRef,
@@ -716,7 +708,41 @@ impl ControlPlaneService {
         version: PolicyVersion,
     ) -> Result<StoredAuditRecord, ControlPlaneError> {
         let _tx = self.tx_lock.lock().expect("tx_lock poisoned");
+        if version.policy_id != policy.id {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "PolicyVersion.policy_id must match SecurityPolicy.id",
+            ));
+        }
+        if version.lifecycle_state != PolicyLifecycleState::Proposed {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "proposed PolicyVersion must start in PolicyLifecycleState::Proposed",
+            ));
+        }
+        if version.approval.is_some() {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "proposed PolicyVersion must not carry a pre-attached ApprovalRecord",
+            ));
+        }
+        if policy.active_version_id.is_some()
+            || policy.canary_version_id.is_some()
+            || policy.last_known_good_version_id.is_some()
+        {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "proposed SecurityPolicy must have active/canary/LKG version pointers set to None",
+            ));
+        }
+
         let mut storage = self.storage.lock().expect("storage lock poisoned");
+        if let Some(existing) = storage.get_security_policy(policy.id)?
+            && (existing.active_version_id.is_some()
+                || existing.canary_version_id.is_some()
+                || existing.last_known_good_version_id.is_some())
+        {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "cannot overwrite an existing SecurityPolicy with live version pointers via propose_policy",
+            ));
+        }
+
         storage.upsert_security_policy(&policy)?;
         storage.insert_policy_version(&version)?;
         let rec = storage.append_audit_record(&NewAuditEntry {
@@ -727,6 +753,56 @@ impl ControlPlaneService {
             timestamp: now_timestamp(),
             payload_json: serde_json::json!({
                 "policy_id": policy.id.to_string(),
+                "version": version.version,
+                "provenance": version.provenance,
+            })
+            .to_string(),
+        })?;
+        Ok(rec)
+    }
+
+    /// Proposes a new [`PolicyVersion`] (`Proposed`, no pre-attached approval) for an existing
+    /// [`SecurityPolicy`] without modifying its live version pointers.
+    pub fn propose_policy_version(
+        &self,
+        actor: &ActorRef,
+        policy_id: SecurityPolicyId,
+        version: PolicyVersion,
+    ) -> Result<StoredAuditRecord, ControlPlaneError> {
+        let _tx = self.tx_lock.lock().expect("tx_lock poisoned");
+        if version.policy_id != policy_id {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "PolicyVersion.policy_id must match target policy_id",
+            ));
+        }
+        if version.lifecycle_state != PolicyLifecycleState::Proposed {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "proposed PolicyVersion must start in PolicyLifecycleState::Proposed",
+            ));
+        }
+        if version.approval.is_some() {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "proposed PolicyVersion must not carry a pre-attached ApprovalRecord",
+            ));
+        }
+
+        let mut storage = self.storage.lock().expect("storage lock poisoned");
+        let _policy =
+            storage
+                .get_security_policy(policy_id)?
+                .ok_or_else(|| ControlPlaneError::NotFound {
+                    kind: "security_policy",
+                    id: policy_id.to_string(),
+                })?;
+        storage.insert_policy_version(&version)?;
+        let rec = storage.append_audit_record(&NewAuditEntry {
+            actor: actor.clone(),
+            action: "policy.propose_version".to_owned(),
+            target_kind: "policy_version".to_owned(),
+            target_id: version.id.to_string(),
+            timestamp: now_timestamp(),
+            payload_json: serde_json::json!({
+                "policy_id": policy_id.to_string(),
                 "version": version.version,
                 "provenance": version.provenance,
             })
@@ -765,6 +841,11 @@ impl ControlPlaneService {
                     kind: "policy_version",
                     id: version_id.to_string(),
                 })?;
+        if version.policy_id != policy_id {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "PolicyVersion.policy_id does not match policy_id",
+            ));
+        }
 
         let ctx = TransitionContext {
             risk_class: policy.risk_class,
@@ -829,6 +910,11 @@ impl ControlPlaneService {
 
     /// Records audited approval for a policy version, attaching an [`ApprovalRecord`] backed by
     /// a real persisted SHA-256 [`StoredAuditRecord`].
+    ///
+    /// Pre-validates `version.policy_id == policy_id`, `lifecycle_state == AwaitingApproval`,
+    /// `version.approval.is_none()`, non-empty rationale/actor, and human actor kind allowlist
+    /// (`operator` | `human` | `admin`) for `Inferred`/`Imported` policies BEFORE appending the
+    /// audit record.
     pub fn approve_policy(
         &self,
         actor: &ActorRef,
@@ -838,6 +924,17 @@ impl ControlPlaneService {
     ) -> Result<(ApprovalRecord, StoredAuditRecord), ControlPlaneError> {
         let _tx = self.tx_lock.lock().expect("tx_lock poisoned");
         let rationale = rationale.into();
+        if actor.kind.trim().is_empty() || actor.id.trim().is_empty() {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "approving actor kind and id must be non-empty",
+            ));
+        }
+        if rationale.trim().is_empty() {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "approval rationale must be non-empty",
+            ));
+        }
+
         let mut storage = self.storage.lock().expect("storage lock poisoned");
 
         let _policy =
@@ -854,6 +951,32 @@ impl ControlPlaneService {
                     kind: "policy_version",
                     id: version_id.to_string(),
                 })?;
+        if version.policy_id != policy_id {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "PolicyVersion.policy_id does not match policy_id",
+            ));
+        }
+        if version.lifecycle_state != PolicyLifecycleState::AwaitingApproval {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "policy version must be in PolicyLifecycleState::AwaitingApproval to be approved",
+            ));
+        }
+        if version.approval.is_some() {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "policy version already has an attached ApprovalRecord",
+            ));
+        }
+        if matches!(
+            version.provenance,
+            Provenance::Inferred | Provenance::Imported
+        ) {
+            let kind_lower = actor.kind.trim().to_ascii_lowercase();
+            if !matches!(kind_lower.as_str(), "operator" | "human" | "admin") {
+                return Err(ControlPlaneError::InvalidPolicyMutation(
+                    "Inferred/Imported policies require human actor kind ('operator', 'human', or 'admin')",
+                ));
+            }
+        }
 
         let approved_at = now_timestamp();
         let audit_rec = storage.append_audit_record(&NewAuditEntry {
@@ -917,6 +1040,11 @@ impl ControlPlaneService {
                     kind: "policy_version",
                     id: version_id.to_string(),
                 })?;
+        if version.policy_id != policy_id {
+            return Err(ControlPlaneError::InvalidPolicyMutation(
+                "PolicyVersion.policy_id does not match policy_id",
+            ));
+        }
 
         let target_state = if as_canary {
             PolicyLifecycleState::Canary
@@ -967,13 +1095,12 @@ impl ControlPlaneService {
             &dyn_routes,
             &dyn_upstreams,
         )?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         // Compile BEFORE mutating SQLite or publishing so failures retain LKG.
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             any_canary,
             0,
             now_timestamp(),
@@ -1004,8 +1131,12 @@ impl ControlPlaneService {
         Ok(published.metadata.clone())
     }
 
-    /// Performs a targeted rollback of `policy_id` to its `last_known_good_version_id`
-    /// (or deactivates it if none existed), preserving all other active policies and routes.
+    /// Performs a targeted rollback of `policy_id`:
+    /// - If a canary version is active (`canary_version_id.is_some()`), rolls back ONLY the
+    ///   canary and preserves `active_version_id` untouched.
+    /// - Otherwise, rolls back `active_version_id`, restoring `last_known_good_version_id`
+    ///   (persisting its `Active` state in SQLite and clearing `last_known_good_version_id`)
+    ///   or deactivating the policy if no prior LKG version existed.
     pub fn rollback_policy(
         &self,
         actor: &ActorRef,
@@ -1028,52 +1159,89 @@ impl ControlPlaneService {
                     id: policy_id.to_string(),
                 })?;
 
-        let current_vid = policy
-            .canary_version_id
-            .or(policy.active_version_id)
-            .ok_or(ControlPlaneError::NothingToRollback { policy_id })?;
-
-        let current_ver = storage.get_policy_version(current_vid)?.ok_or_else(|| {
-            ControlPlaneError::NotFound {
-                kind: "policy_version",
-                id: current_vid.to_string(),
+        let (rolled_back_vid, restored_version, persist_restored_active) = if let Some(canary_vid) =
+            policy.canary_version_id
+        {
+            let canary_ver = storage.get_policy_version(canary_vid)?.ok_or_else(|| {
+                ControlPlaneError::NotFound {
+                    kind: "policy_version",
+                    id: canary_vid.to_string(),
+                }
+            })?;
+            if is_pinned_emergency(&canary_ver) && !confirm_unpin_emergency {
+                return Err(
+                    ControlPlaneError::PinnedEmergencyRollbackRequiresConfirmation { policy_id },
+                );
             }
-        })?;
+            let ctx = TransitionContext {
+                risk_class: policy.risk_class,
+                provenance: canary_ver.provenance,
+                approval: canary_ver.approval.as_ref(),
+                automation_envelope_matched: false,
+                confirm_direct_activation: false,
+            };
+            validate_transition(
+                canary_ver.lifecycle_state,
+                PolicyLifecycleState::RolledBack,
+                &ctx,
+            )?;
 
-        if is_pinned_emergency(&current_ver) && !confirm_unpin_emergency {
-            return Err(
-                ControlPlaneError::PinnedEmergencyRollbackRequiresConfirmation { policy_id },
-            );
-        }
-
-        let ctx = TransitionContext {
-            risk_class: policy.risk_class,
-            provenance: current_ver.provenance,
-            approval: current_ver.approval.as_ref(),
-            automation_envelope_matched: false,
-            confirm_direct_activation: false,
-        };
-        validate_transition(
-            current_ver.lifecycle_state,
-            PolicyLifecycleState::RolledBack,
-            &ctx,
-        )?;
-
-        let restored_lkg = if let Some(lkg_id) = policy.last_known_good_version_id {
-            storage.get_policy_version(lkg_id)?
+            // Clear ONLY canary_version_id; preserve active_version_id untouched.
+            policy.canary_version_id = None;
+            let preserved_active = if let Some(active_vid) = policy.active_version_id {
+                storage.get_policy_version(active_vid)?
+            } else {
+                None
+            };
+            (canary_vid, preserved_active, false)
         } else {
-            None
+            let active_vid = policy
+                .active_version_id
+                .ok_or(ControlPlaneError::NothingToRollback { policy_id })?;
+            let active_ver = storage.get_policy_version(active_vid)?.ok_or_else(|| {
+                ControlPlaneError::NotFound {
+                    kind: "policy_version",
+                    id: active_vid.to_string(),
+                }
+            })?;
+            if is_pinned_emergency(&active_ver) && !confirm_unpin_emergency {
+                return Err(
+                    ControlPlaneError::PinnedEmergencyRollbackRequiresConfirmation { policy_id },
+                );
+            }
+            let ctx = TransitionContext {
+                risk_class: policy.risk_class,
+                provenance: active_ver.provenance,
+                approval: active_ver.approval.as_ref(),
+                automation_envelope_matched: false,
+                confirm_direct_activation: false,
+            };
+            validate_transition(
+                active_ver.lifecycle_state,
+                PolicyLifecycleState::RolledBack,
+                &ctx,
+            )?;
+
+            let restored_lkg = if let Some(lkg_id) = policy.last_known_good_version_id {
+                storage.get_policy_version(lkg_id)?.map(|mut v| {
+                    v.lifecycle_state = PolicyLifecycleState::Active;
+                    v
+                })
+            } else {
+                None
+            };
+            policy.active_version_id = restored_lkg.as_ref().map(|v| v.id);
+            policy.last_known_good_version_id = None;
+            (active_vid, restored_lkg, true)
         };
 
-        policy.canary_version_id = None;
-        policy.active_version_id = restored_lkg.as_ref().map(|v| v.id);
         policy.updated_at = now_timestamp();
 
         let (mut policies, _) = collect_enforceable_policies(&storage)?;
         policies.retain(|(p, _)| p.id != policy_id);
-        if let Some(mut lkg_ver) = restored_lkg {
-            lkg_ver.lifecycle_state = PolicyLifecycleState::Active;
-            policies.push((policy.clone(), lkg_ver));
+        let restored_vid = restored_version.as_ref().map(|v| v.id);
+        if let Some(restored_ver) = restored_version {
+            policies.push((policy.clone(), restored_ver));
         }
         let any_canary = policies
             .iter()
@@ -1089,22 +1257,24 @@ impl ControlPlaneService {
             &dyn_routes,
             &dyn_upstreams,
         )?;
-        let audit_ids = collect_audit_ids(&storage)?;
 
         let compiled = ControlPlaneCompiler::compile(
             inventory,
             policies,
-            &audit_ids,
+            &*storage,
             any_canary,
             0,
             now_timestamp(),
         )?;
 
         storage.update_policy_version_lifecycle(
-            current_vid,
+            rolled_back_vid,
             PolicyLifecycleState::RolledBack,
             None,
         )?;
+        if persist_restored_active && let Some(lkg_vid) = restored_vid {
+            storage.update_policy_version_lifecycle(lkg_vid, PolicyLifecycleState::Active, None)?;
+        }
         storage.upsert_security_policy(&policy)?;
         storage.append_audit_record(&NewAuditEntry {
             actor: actor.clone(),
@@ -1113,7 +1283,7 @@ impl ControlPlaneService {
             target_id: policy_id.to_string(),
             timestamp: now_timestamp(),
             payload_json: serde_json::json!({
-                "rolled_back_version_id": current_vid.to_string(),
+                "rolled_back_version_id": rolled_back_vid.to_string(),
                 "restored_version_id": policy.active_version_id.map(|v| v.to_string()),
                 "confirm_unpin_emergency": confirm_unpin_emergency,
             })
@@ -1215,7 +1385,8 @@ impl ControlPlaneService {
                         if n == 0 {
                             security_open = false;
                         } else {
-                            persist_security_batch(&storage, &stats, &security_buf);
+                            let batch = std::mem::take(&mut security_buf);
+                            persist_security_batch(&storage, &stats, batch).await;
                         }
                     }
                     n = traffic_rx.recv_batch(&mut traffic_buf, TELEMETRY_BATCH_SIZE), if traffic_open => {
@@ -1239,7 +1410,7 @@ impl ControlPlaneService {
                 security_buf.push(ev);
             }
             if !security_buf.is_empty() {
-                persist_security_batch(&storage, &stats, &security_buf);
+                persist_security_batch(&storage, &stats, security_buf).await;
             }
         });
 
@@ -1250,34 +1421,51 @@ impl ControlPlaneService {
     }
 }
 
-fn persist_security_batch(
+async fn persist_security_batch(
     storage: &Arc<Mutex<SqliteStorage>>,
-    stats: &TelemetryAggregationCounters,
-    events: &[SecurityEvent],
+    stats: &Arc<TelemetryAggregationCounters>,
+    events: Vec<SecurityEvent>,
 ) {
+    if events.is_empty() {
+        return;
+    }
     stats
         .security_events_processed
         .fetch_add(events.len() as u64, Ordering::Relaxed);
-    let guard = storage.lock().expect("storage lock poisoned");
-    for ev in events {
-        if let Ok(payload_json) = serde_json::to_string(ev) {
-            let row = StoredSecurityEvent {
-                id: ev.id,
-                category: ev.category,
-                severity: ev.severity,
-                application_id: ev.application_id,
-                route_id: ev.route_id,
-                policy_id: ev.policy_id,
-                timestamp: ev.timestamp,
-                payload_json,
-            };
-            if guard.insert_security_event(&row).is_ok() {
-                stats
-                    .security_events_persisted
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
+
+    let rows: Vec<StoredSecurityEvent> = events
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::to_string(&ev)
+                .ok()
+                .map(|payload_json| StoredSecurityEvent {
+                    id: ev.id,
+                    category: ev.category,
+                    severity: ev.severity,
+                    application_id: ev.application_id,
+                    route_id: ev.route_id,
+                    policy_id: ev.policy_id,
+                    timestamp: ev.timestamp,
+                    payload_json,
+                })
+        })
+        .collect();
+
+    if rows.is_empty() {
+        return;
     }
+
+    let storage_clone = Arc::clone(storage);
+    let stats_clone = Arc::clone(stats);
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut guard = storage_clone.lock().expect("storage lock poisoned");
+        if let Ok(inserted) = guard.insert_security_events_batch(&rows) {
+            stats_clone
+                .security_events_persisted
+                .fetch_add(inserted as u64, Ordering::Relaxed);
+        }
+    })
+    .await;
 }
 
 fn collect_enforceable_policies(
@@ -1300,24 +1488,6 @@ fn collect_enforceable_policies(
         }
     }
     Ok((out, is_canary))
-}
-
-fn collect_audit_ids(
-    storage: &SqliteStorage,
-) -> Result<BTreeSet<AuditRecordId>, ControlPlaneError> {
-    let mut ids = BTreeSet::new();
-    let mut after_seq = None;
-    loop {
-        let batch = storage.list_audit_records(after_seq, Some(1_000))?;
-        if batch.is_empty() {
-            break;
-        }
-        after_seq = batch.last().map(|r| r.seq);
-        for rec in batch {
-            ids.insert(rec.id);
-        }
-    }
-    Ok(ids)
 }
 
 fn is_pinned_emergency(version: &PolicyVersion) -> bool {
@@ -1544,6 +1714,28 @@ mod tests {
             }
         }
 
+        let lid = ListenerId::new();
+        let initial_listener = ListenerConfig {
+            bootstrap: ListenerBootstrapConfig {
+                id: lid,
+                name: "https".to_owned(),
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+                protocols: ListenerProtocols::Http1Only,
+            },
+            runtime: ListenerRuntimePolicy {
+                listener_id: lid,
+                tls: Some(ListenerTlsConfig {
+                    cert_ref: SecretRef::parse("file:///etc/ossyra/c.pem").unwrap(),
+                    key_ref: SecretRef::parse("file:///etc/ossyra/k.pem").unwrap(),
+                    require_sni: true,
+                }),
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: Vec::new(),
+            },
+        };
+
         let reloader = Arc::new(CountingReloader {
             committed: AtomicUsize::new(0),
             dropped_uncommitted: Arc::new(AtomicUsize::new(0)),
@@ -1553,38 +1745,22 @@ mod tests {
         let health = DataPlaneHealthView::new(Arc::new(TelemetryMetrics::default()));
         let svc = ControlPlaneService::bootstrap(
             BootstrapConfig::default(),
-            StaticProxyConfig::default(),
+            StaticProxyConfig {
+                listeners: vec![initial_listener.clone()],
+                ..Default::default()
+            },
             storage,
             Some(reloader_dyn),
             health,
         )
         .unwrap();
+        assert_eq!(reloader.committed.load(Ordering::SeqCst), 1);
 
-        let lid = ListenerId::new();
         let static_origin = ConfigOrigin::StaticFile {
             source_path: "ossyra.toml".to_owned(),
         };
         let bad_static = StaticProxyConfig {
-            listeners: vec![ListenerConfig {
-                bootstrap: ListenerBootstrapConfig {
-                    id: lid,
-                    name: "https".to_owned(),
-                    bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
-                    protocols: ListenerProtocols::Http1Only,
-                },
-                runtime: ListenerRuntimePolicy {
-                    listener_id: lid,
-                    tls: Some(ListenerTlsConfig {
-                        cert_ref: SecretRef::parse("file:///etc/ossyra/c.pem").unwrap(),
-                        key_ref: SecretRef::parse("file:///etc/ossyra/k.pem").unwrap(),
-                        require_sni: true,
-                    }),
-                    limits: ListenerLimits::default(),
-                    timeouts: ListenerTimeouts::default(),
-                    forwarded_header_policy: ForwardedHeaderPolicy::default(),
-                    trusted_proxy_ids: Vec::new(),
-                },
-            }],
+            listeners: vec![initial_listener],
             routes: vec![make_route(
                 ApplicationId::new(),
                 UpstreamId::new(),
@@ -1596,8 +1772,47 @@ mod tests {
 
         assert!(svc.reload_static_config(&operator(), bad_static).is_err());
         assert_eq!(svc.snapshot_reader().load().metadata.generation, 1);
-        assert_eq!(reloader.committed.load(Ordering::SeqCst), 0);
+        assert_eq!(reloader.committed.load(Ordering::SeqCst), 1);
         assert_eq!(reloader.dropped_uncommitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn static_reload_rejects_listener_bootstrap_changes_with_restart_required() {
+        let svc = make_service();
+        let lid = ListenerId::new();
+        let added_listener = ListenerConfig {
+            bootstrap: ListenerBootstrapConfig {
+                id: lid,
+                name: "added".to_owned(),
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
+                protocols: ListenerProtocols::Http1Only,
+            },
+            runtime: ListenerRuntimePolicy {
+                listener_id: lid,
+                tls: None,
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: Vec::new(),
+            },
+        };
+        let err = svc
+            .reload_static_config(
+                &operator(),
+                StaticProxyConfig {
+                    listeners: vec![added_listener],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ControlPlaneError::Config(ConfigError::RestartRequired {
+                field: "listener.bootstrap",
+                ..
+            })
+        ));
+        assert_eq!(svc.snapshot_reader().load().metadata.generation, 1);
     }
 
     #[test]
@@ -1806,5 +2021,249 @@ mod tests {
             svc.delete_dynamic_route(&operator(), static_route.id),
             Err(ControlPlaneError::StaticOwnershipConflict { kind: "route", .. })
         ));
+    }
+
+    #[test]
+    fn propose_and_approve_enforce_lifecycle_invariants_without_spurious_audit_records() {
+        let svc = make_service();
+        let now = Timestamp::from_epoch_millis(1_700_000_000_000);
+        let policy_id = SecurityPolicyId::new();
+        let v1_id = PolicyVersionId::new();
+
+        let base_policy = SecurityPolicy {
+            id: policy_id,
+            name: "guard-policy".to_owned(),
+            rationale: "test".to_owned(),
+            scope: PolicyScope::Global,
+            active_version_id: None,
+            canary_version_id: None,
+            last_known_good_version_id: None,
+            risk_class: RiskClass::High,
+            runtime_failure_mode: ossyra_domain::PolicyRuntimeFailureMode::FailClosed,
+            created_at: now,
+            updated_at: now,
+        };
+        let base_version = PolicyVersion {
+            id: v1_id,
+            policy_id,
+            version: 1,
+            schema_version: 1,
+            lifecycle_state: PolicyLifecycleState::Proposed,
+            conditions: vec![],
+            action_spec: PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "blocked".to_owned(),
+                pinned_emergency: false,
+            }),
+            priority: 10,
+            effective_from: None,
+            expires_at: None,
+            provenance: Provenance::Inferred,
+            evidence: vec![],
+            proposed_by: ActorRef::new("intel", "bot"),
+            approval: None,
+            simulation_report_id: None,
+            content_digest: Sha256Digest::compute("ossyra.policy.v1", b"guard-v1"),
+            created_at: now,
+        };
+
+        // 1. Mismatched version.policy_id rejected
+        let mut wrong_pid = base_version.clone();
+        wrong_pid.policy_id = SecurityPolicyId::new();
+        assert!(matches!(
+            svc.propose_policy(&operator(), base_policy.clone(), wrong_pid),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+
+        // 2. Non-Proposed state rejected
+        let mut wrong_state = base_version.clone();
+        wrong_state.lifecycle_state = PolicyLifecycleState::Active;
+        assert!(matches!(
+            svc.propose_policy(&operator(), base_policy.clone(), wrong_state),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+
+        // 3. Pre-set live pointer rejected
+        let mut live_ptr = base_policy.clone();
+        live_ptr.active_version_id = Some(v1_id);
+        assert!(matches!(
+            svc.propose_policy(&operator(), live_ptr, base_version.clone()),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+
+        // Valid propose
+        svc.propose_policy(&operator(), base_policy.clone(), base_version.clone())
+            .unwrap();
+        let count_after_propose = svc.status().unwrap().audit_chain.record_count;
+
+        // 4. Approving while still Proposed (not AwaitingApproval) fails with ZERO new audit rows
+        assert!(matches!(
+            svc.approve_policy(&operator(), policy_id, v1_id, "too early"),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+        assert_eq!(
+            svc.status().unwrap().audit_chain.record_count,
+            count_after_propose
+        );
+
+        // Advance to AwaitingApproval
+        svc.validate_policy(&operator(), policy_id, v1_id).unwrap();
+        let count_after_validate = svc.status().unwrap().audit_chain.record_count;
+
+        // 5. Non-human actor on Inferred policy fails BEFORE appending audit record
+        assert!(matches!(
+            svc.approve_policy(&ActorRef::new("bot", "auto"), policy_id, v1_id, "auto"),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+        // 6. Empty rationale fails BEFORE appending audit record
+        assert!(matches!(
+            svc.approve_policy(&operator(), policy_id, v1_id, "   "),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+        // 7. Wrong policy_id fails BEFORE appending audit record
+        assert!(matches!(
+            svc.approve_policy(&operator(), SecurityPolicyId::new(), v1_id, "ok"),
+            Err(ControlPlaneError::NotFound { .. })
+        ));
+        assert_eq!(
+            svc.status().unwrap().audit_chain.record_count,
+            count_after_validate
+        );
+
+        // Valid approval & activation, then verify propose_policy refuses overwriting live policy
+        svc.approve_policy(&operator(), policy_id, v1_id, "human verified")
+            .unwrap();
+        svc.activate_policy(&operator(), policy_id, v1_id, false, true)
+            .unwrap();
+
+        let mut v2 = base_version;
+        v2.id = PolicyVersionId::new();
+        v2.version = 2;
+        assert!(matches!(
+            svc.propose_policy(&operator(), base_policy, v2),
+            Err(ControlPlaneError::InvalidPolicyMutation(_))
+        ));
+    }
+
+    #[test]
+    fn canary_rollback_preserves_active_policy_and_active_rollback_restores_lkg() {
+        let svc = make_service();
+        let now = Timestamp::from_epoch_millis(1_700_000_000_000);
+        let policy_id = SecurityPolicyId::new();
+        let v1_id = PolicyVersionId::new();
+        let v2_id = PolicyVersionId::new();
+        let v3_id = PolicyVersionId::new();
+
+        let make_ver = |id: PolicyVersionId, ver_num: u64, reason: &str| PolicyVersion {
+            id,
+            policy_id,
+            version: ver_num,
+            schema_version: 1,
+            lifecycle_state: PolicyLifecycleState::Proposed,
+            conditions: vec![],
+            action_spec: PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: reason.to_owned(),
+                pinned_emergency: false,
+            }),
+            priority: 50,
+            effective_from: None,
+            expires_at: None,
+            provenance: Provenance::Declared,
+            evidence: vec![],
+            proposed_by: operator(),
+            approval: None,
+            simulation_report_id: None,
+            content_digest: Sha256Digest::compute("ossyra.policy.v1", reason.as_bytes()),
+            created_at: now,
+        };
+
+        let policy = SecurityPolicy {
+            id: policy_id,
+            name: "canary-preserve-test".to_owned(),
+            rationale: "test".to_owned(),
+            scope: PolicyScope::Global,
+            active_version_id: None,
+            canary_version_id: None,
+            last_known_good_version_id: None,
+            risk_class: RiskClass::Medium,
+            runtime_failure_mode: ossyra_domain::PolicyRuntimeFailureMode::FailClosed,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Activate v1 as Active
+        svc.propose_policy(&operator(), policy, make_ver(v1_id, 1, "v1"))
+            .unwrap();
+        svc.validate_policy(&operator(), policy_id, v1_id).unwrap();
+        svc.approve_policy(&operator(), policy_id, v1_id, "ok v1")
+            .unwrap();
+        let m1 = svc
+            .activate_policy(&operator(), policy_id, v1_id, false, true)
+            .unwrap();
+        assert_eq!(m1.policy_versions.get(&policy_id), Some(&v1_id));
+
+        // Activate v2 as Canary on top of Active v1
+        svc.propose_policy_version(&operator(), policy_id, make_ver(v2_id, 2, "v2"))
+            .unwrap();
+        svc.validate_policy(&operator(), policy_id, v2_id).unwrap();
+        svc.approve_policy(&operator(), policy_id, v2_id, "ok v2")
+            .unwrap();
+        let m2 = svc
+            .activate_policy(&operator(), policy_id, v2_id, true, false)
+            .unwrap();
+        assert!(m2.is_canary);
+        assert_eq!(m2.policy_versions.get(&policy_id), Some(&v2_id));
+
+        // Roll back Canary v2 -> MUST preserve Active v1 untouched!
+        let m_rb_canary = svc.rollback_policy(&operator(), policy_id, false).unwrap();
+        assert!(!m_rb_canary.is_canary);
+        assert_eq!(m_rb_canary.policy_versions.get(&policy_id), Some(&v1_id));
+
+        // Now activate v3 as Active (so v1 becomes last_known_good_version_id)
+        svc.propose_policy_version(&operator(), policy_id, make_ver(v3_id, 3, "v3"))
+            .unwrap();
+        svc.validate_policy(&operator(), policy_id, v3_id).unwrap();
+        svc.approve_policy(&operator(), policy_id, v3_id, "ok v3")
+            .unwrap();
+        let m3 = svc
+            .activate_policy(&operator(), policy_id, v3_id, false, true)
+            .unwrap();
+        assert_eq!(m3.policy_versions.get(&policy_id), Some(&v3_id));
+
+        // Roll back Active v3 -> restores LKG v1 as Active and clears last_known_good_version_id!
+        let m_rb_active = svc.rollback_policy(&operator(), policy_id, false).unwrap();
+        assert_eq!(m_rb_active.policy_versions.get(&policy_id), Some(&v1_id));
+
+        // Verify SQLite persisted state of policy & versions
+        let storage = svc.storage.lock().unwrap();
+        let stored_pol = storage.get_security_policy(policy_id).unwrap().unwrap();
+        assert_eq!(stored_pol.active_version_id, Some(v1_id));
+        assert_eq!(stored_pol.canary_version_id, None);
+        assert_eq!(stored_pol.last_known_good_version_id, None);
+        assert_eq!(
+            storage
+                .get_policy_version(v1_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_state,
+            PolicyLifecycleState::Active
+        );
+        assert_eq!(
+            storage
+                .get_policy_version(v2_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_state,
+            PolicyLifecycleState::RolledBack
+        );
+        assert_eq!(
+            storage
+                .get_policy_version(v3_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_state,
+            PolicyLifecycleState::RolledBack
+        );
     }
 }

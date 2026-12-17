@@ -1,14 +1,14 @@
 //! Configuration loader, Bootstrap > StaticFile > DynamicApi precedence resolver,
 //! conflict detector, and D-09 intelligence egress guard.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 
 use ossyra_domain::{
     Application, BootstrapConfig, ConfigOrigin, IntelligenceEgressMode, ListenerConfig, Route,
-    SsrfPolicy, TrustedProxy, Upstream, UpstreamHost, validate_literal_target,
+    SsrfPolicy, TrustedProxy, Upstream, UpstreamHost, UpstreamScheme, validate_literal_target,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,14 +79,23 @@ pub enum ConfigError {
         upstream_name: String,
         detail: String,
     },
-    #[error(
-        "changing '{field}' from {current:?} to {requested:?} requires a full restart (bootstrap-only)"
-    )]
-    RestartRequired {
-        field: &'static str,
-        current: IntelligenceEgressMode,
-        requested: IntelligenceEgressMode,
+    #[error("duplicate {kind} '{identifier}' within static configuration")]
+    DuplicateEntity {
+        kind: &'static str,
+        identifier: String,
     },
+    #[error("invalid listener '{listener_id}': {reason}")]
+    InvalidListener {
+        listener_id: String,
+        reason: &'static str,
+    },
+    #[error("invalid upstream '{upstream_name}': {reason}")]
+    InvalidUpstream {
+        upstream_name: String,
+        reason: &'static str,
+    },
+    #[error("changing '{field}' requires a full restart (bootstrap-only): {detail}")]
+    RestartRequired { field: &'static str, detail: String },
     #[error(
         "external intelligence egress is blocked under bootstrap mode {mode:?} (Decision D-09)"
     )]
@@ -129,10 +138,58 @@ pub fn validate_intelligence_egress_mutation(
     if requested != bootstrap.intelligence_egress {
         return Err(ConfigError::RestartRequired {
             field: "intelligence.egress",
-            current: bootstrap.intelligence_egress,
-            requested,
+            detail: format!(
+                "cannot change intelligence.egress from {:?} to {:?} at runtime",
+                bootstrap.intelligence_egress, requested
+            ),
         });
     }
+    Ok(())
+}
+
+/// Enforces ADR-0002 §4 / ADR-0003 §2: listener bootstrap definitions (bind addresses, IDs,
+/// names, protocols, and the set of listeners) are restart-only and cannot change on hot reload.
+pub fn validate_listener_bootstrap_immutability(
+    current: &[ListenerConfig],
+    candidate: &[ListenerConfig],
+) -> Result<(), ConfigError> {
+    let current_map: BTreeMap<_, _> = current
+        .iter()
+        .map(|l| (l.bootstrap.id, &l.bootstrap))
+        .collect();
+    let candidate_map: BTreeMap<_, _> = candidate
+        .iter()
+        .map(|l| (l.bootstrap.id, &l.bootstrap))
+        .collect();
+
+    if current_map.len() != candidate_map.len() {
+        return Err(ConfigError::RestartRequired {
+            field: "listener.bootstrap",
+            detail: format!(
+                "cannot add or remove listeners on hot reload (current={}, candidate={})",
+                current_map.len(),
+                candidate_map.len()
+            ),
+        });
+    }
+
+    for (id, cur_boot) in &current_map {
+        let Some(cand_boot) = candidate_map.get(id) else {
+            return Err(ConfigError::RestartRequired {
+                field: "listener.bootstrap",
+                detail: format!("listener '{id}' was removed or replaced on hot reload"),
+            });
+        };
+        if cur_boot != cand_boot {
+            return Err(ConfigError::RestartRequired {
+                field: "listener.bootstrap",
+                detail: format!(
+                    "listener '{id}' bootstrap fields (name/bind_addr/protocols) cannot change on hot reload"
+                ),
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -160,9 +217,29 @@ pub fn validate_and_merge_config(
         validate_intelligence_egress_mutation(bootstrap, requested_egress)?;
     }
 
-    // 2. Enforce Bootstrap hard ceilings on static listeners (REJECT, NEVER silently clamp).
+    // 2. Enforce listener structural invariants & Bootstrap hard ceilings (REJECT, NEVER silently clamp).
+    let mut seen_listener_ids = BTreeSet::new();
+    let mut seen_bind_addrs = BTreeSet::new();
     let mut self_listeners = Vec::with_capacity(static_cfg.listeners.len());
     for listener in &static_cfg.listeners {
+        if listener.bootstrap.id != listener.runtime.listener_id {
+            return Err(ConfigError::InvalidListener {
+                listener_id: listener.bootstrap.id.to_string(),
+                reason: "listener.bootstrap.id must equal listener.runtime.listener_id",
+            });
+        }
+        if !seen_listener_ids.insert(listener.bootstrap.id) {
+            return Err(ConfigError::InvalidListener {
+                listener_id: listener.bootstrap.id.to_string(),
+                reason: "duplicate listener id",
+            });
+        }
+        if !seen_bind_addrs.insert(listener.bootstrap.bind_addr) {
+            return Err(ConfigError::InvalidListener {
+                listener_id: listener.bootstrap.id.to_string(),
+                reason: "duplicate listener bind_addr",
+            });
+        }
         if listener.runtime.limits.max_total_header_bytes
             > bootstrap.max_listener_header_bytes_ceiling
         {
@@ -191,7 +268,7 @@ pub fn validate_and_merge_config(
         self_listeners.push(listener.bootstrap.bind_addr);
     }
 
-    // 3. Validate origin boundaries & collect static identifiers for conflict detection.
+    // 3. Validate origin boundaries & collect static identifiers for intra-static & cross-origin conflict detection.
     let mut static_app_ids = BTreeSet::new();
     let mut static_app_slugs = BTreeSet::new();
     for app in &static_cfg.applications {
@@ -202,8 +279,18 @@ pub fn validate_and_merge_config(
                 reason: "static config applications must have ConfigOrigin::StaticFile",
             });
         }
-        static_app_ids.insert(app.id);
-        static_app_slugs.insert(app.slug.clone());
+        if !static_app_ids.insert(app.id) {
+            return Err(ConfigError::DuplicateEntity {
+                kind: "application",
+                identifier: app.id.to_string(),
+            });
+        }
+        if !static_app_slugs.insert(app.slug.clone()) {
+            return Err(ConfigError::DuplicateEntity {
+                kind: "application",
+                identifier: app.slug.clone(),
+            });
+        }
     }
 
     let mut static_upstream_ids = BTreeSet::new();
@@ -216,9 +303,19 @@ pub fn validate_and_merge_config(
                 reason: "static config upstreams must have ConfigOrigin::StaticFile",
             });
         }
+        if !static_upstream_ids.insert(up.id) {
+            return Err(ConfigError::DuplicateEntity {
+                kind: "upstream",
+                identifier: up.id.to_string(),
+            });
+        }
+        if !static_upstream_names.insert(up.name.clone()) {
+            return Err(ConfigError::DuplicateEntity {
+                kind: "upstream",
+                identifier: up.name.clone(),
+            });
+        }
         validate_upstream_against_bootstrap(bootstrap, up, &self_listeners)?;
-        static_upstream_ids.insert(up.id);
-        static_upstream_names.insert(up.name.clone());
     }
 
     let mut static_route_ids = BTreeSet::new();
@@ -230,7 +327,12 @@ pub fn validate_and_merge_config(
                 reason: "static config routes must have ConfigOrigin::StaticFile",
             });
         }
-        static_route_ids.insert(route.id);
+        if !static_route_ids.insert(route.id) {
+            return Err(ConfigError::DuplicateEntity {
+                kind: "route",
+                identifier: route.id.to_string(),
+            });
+        }
     }
 
     // 4. Validate dynamic entities against origin, Bootstrap ceilings, SSRF, and static conflicts.
@@ -328,6 +430,13 @@ fn validate_upstream_against_bootstrap(
     upstream: &Upstream,
     self_listeners: &[SocketAddr],
 ) -> Result<(), ConfigError> {
+    if upstream.targets.is_empty() {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream.name.clone(),
+            reason: "upstream must define at least one target",
+        });
+    }
+
     if upstream.allow_private_dns_targets && !bootstrap.allow_private_dns_targets_ceiling {
         return Err(ConfigError::ExceedsBootstrapCeiling {
             field: "allow_private_dns_targets",
@@ -345,7 +454,26 @@ fn validate_upstream_against_bootstrap(
     };
 
     for target in &upstream.targets {
+        if target.weight == 0 {
+            return Err(ConfigError::InvalidUpstream {
+                upstream_name: upstream.name.clone(),
+                reason: "upstream target weight must be greater than zero",
+            });
+        }
         if let UpstreamHost::LiteralIp(ip) = target.host {
+            if target.scheme == UpstreamScheme::Https
+                && target
+                    .tls_server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(ConfigError::InvalidUpstream {
+                    upstream_name: upstream.name.clone(),
+                    reason: "HTTPS literal-IP upstream target requires non-empty tls_server_name",
+                });
+            }
             let addr = SocketAddr::new(ip, target.port);
             validate_literal_target(addr, &upstream.origin, &ssrf_policy).map_err(|e| {
                 ConfigError::SsrfViolation {
@@ -623,5 +751,171 @@ mod tests {
             ..Default::default()
         };
         assert!(check_external_intelligence_egress(&remote).is_ok());
+    }
+
+    #[test]
+    fn listener_bootstrap_immutability_and_structural_validation() {
+        let bootstrap = BootstrapConfig::default();
+
+        // Mismatched bootstrap.id vs runtime.listener_id
+        let mut mismatched = sample_listener(16 * 1024, 32);
+        mismatched.runtime.listener_id = ListenerId::new();
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    listeners: vec![mismatched],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::InvalidListener { .. })
+        ));
+
+        // Duplicate listener bind_addr
+        let l1 = sample_listener(16 * 1024, 32);
+        let l2 = sample_listener(16 * 1024, 32); // same 127.0.0.1:8080
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    listeners: vec![l1.clone(), l2],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::InvalidListener { .. })
+        ));
+
+        // Hot reload: adding/removing/changing bootstrap fields -> RestartRequired
+        assert!(matches!(
+            validate_listener_bootstrap_immutability(&[], std::slice::from_ref(&l1)),
+            Err(ConfigError::RestartRequired {
+                field: "listener.bootstrap",
+                ..
+            })
+        ));
+        let mut changed_port = l1.clone();
+        changed_port.bootstrap.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
+        assert!(matches!(
+            validate_listener_bootstrap_immutability(std::slice::from_ref(&l1), &[changed_port]),
+            Err(ConfigError::RestartRequired {
+                field: "listener.bootstrap",
+                ..
+            })
+        ));
+        // Changing only runtime limits is allowed on hot reload
+        let mut runtime_only = l1.clone();
+        runtime_only.runtime.limits.max_header_count = 16;
+        assert!(validate_listener_bootstrap_immutability(&[l1], &[runtime_only]).is_ok());
+    }
+
+    #[test]
+    fn intra_static_duplicates_and_invalid_upstream_targets_are_rejected() {
+        let bootstrap = BootstrapConfig::default();
+        let static_origin = ConfigOrigin::StaticFile {
+            source_path: "ossyra.toml".to_owned(),
+        };
+
+        // Duplicate static application slug
+        let a1 = sample_app("dup-slug", static_origin.clone());
+        let a2 = sample_app("dup-slug", static_origin.clone());
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    applications: vec![a1, a2],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::DuplicateEntity {
+                kind: "application",
+                ..
+            })
+        ));
+
+        // Duplicate static upstream name
+        let u1 = sample_upstream("dup-up", static_origin.clone(), false);
+        let u2 = sample_upstream("dup-up", static_origin.clone(), false);
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    upstreams: vec![u1, u2],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::DuplicateEntity {
+                kind: "upstream",
+                ..
+            })
+        ));
+
+        // Empty targets
+        let mut empty_targets = sample_upstream("empty", static_origin.clone(), false);
+        empty_targets.targets.clear();
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    upstreams: vec![empty_targets],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::InvalidUpstream { .. })
+        ));
+
+        // Zero weight
+        let mut zero_weight = sample_upstream("zero-w", static_origin.clone(), false);
+        zero_weight.targets[0].weight = 0;
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    upstreams: vec![zero_weight],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::InvalidUpstream { .. })
+        ));
+
+        // HTTPS literal-IP target missing tls_server_name
+        let mut https_ip_no_sni = sample_upstream("no-sni", static_origin, false);
+        https_ip_no_sni.targets[0] = UpstreamTarget {
+            host: UpstreamHost::LiteralIp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            port: 8443,
+            scheme: UpstreamScheme::Https,
+            tls_server_name: None,
+            weight: 1,
+        };
+        assert!(matches!(
+            validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig {
+                    upstreams: vec![https_ip_no_sni],
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                &[]
+            ),
+            Err(ConfigError::InvalidUpstream { .. })
+        ));
     }
 }

@@ -1,21 +1,40 @@
 //! Atomic snapshot compiler and two-phase `TlsReloader` coordinator.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ossyra_domain::config::TlsReloadError;
 use ossyra_domain::{
-    AuditRecordId, BootstrapConfig, PolicyActionSpec, PolicyVersion, PolicyVersionId, Provenance,
-    SecurityPolicy, SecurityPolicyId, StagedTlsBundle, Timestamp, TlsReloader,
+    AuditRecordId, BootstrapConfig, ListenerConfig, PolicyActionSpec, PolicyVersion,
+    PolicyVersionId, Provenance, SecurityPolicy, SecurityPolicyId, StagedTlsBundle, Timestamp,
+    TlsReloader,
 };
 use ossyra_policy::{
     CompiledRuntimeSnapshot, SnapshotCompileError, SnapshotCompileInput, SnapshotCompiler,
     SnapshotPublisher,
 };
+use ossyra_storage::{SqliteStorage, StorageError, StoredAuditRecord};
 use ossyra_telemetry::DataPlaneHealthView;
 use thiserror::Error;
 
 use crate::config_loader::{ConfigError, ResolvedInventory};
+
+/// Targeted lookup seam for verifying persisted approval audit records without scanning
+/// the entire `audit_records` table.
+pub trait ApprovalAuditLookup {
+    fn get_audit_record(
+        &self,
+        id: AuditRecordId,
+    ) -> Result<Option<StoredAuditRecord>, StorageError>;
+}
+
+impl ApprovalAuditLookup for SqliteStorage {
+    fn get_audit_record(
+        &self,
+        id: AuditRecordId,
+    ) -> Result<Option<StoredAuditRecord>, StorageError> {
+        SqliteStorage::get_audit_record(self, id)
+    }
+}
 
 /// Errors returned by snapshot compilation and two-phase TLS coordination.
 #[derive(Debug, Error)]
@@ -26,6 +45,8 @@ pub enum CompilerError {
     Snapshot(#[from] SnapshotCompileError),
     #[error(transparent)]
     TlsReload(#[from] TlsReloadError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     #[error(
         "promoted policy {policy_id} version {version_id} references missing approval audit record {audit_id}"
     )]
@@ -34,30 +55,40 @@ pub enum CompilerError {
         version_id: PolicyVersionId,
         audit_id: AuditRecordId,
     },
+    #[error(
+        "promoted policy {policy_id} version {version_id} approval audit record {audit_id} failed binding check: {reason}"
+    )]
+    InvalidApprovalAuditBinding {
+        policy_id: SecurityPolicyId,
+        version_id: PolicyVersionId,
+        audit_id: AuditRecordId,
+        reason: &'static str,
+    },
 }
 
 /// Request bundle for [`compile_and_publish_with_tls`].
-pub struct CompileAndPublishRequest<'a> {
+pub struct CompileAndPublishRequest<'a, L: ApprovalAuditLookup + ?Sized> {
     pub bootstrap: &'a BootstrapConfig,
     pub inventory: ResolvedInventory,
     pub policies: Vec<(SecurityPolicy, PolicyVersion)>,
-    pub existing_audit_ids: &'a BTreeSet<AuditRecordId>,
+    pub audit_lookup: &'a L,
     pub is_canary: bool,
     pub compiled_at: Timestamp,
     pub tls_reloader: Option<&'a Arc<dyn TlsReloader>>,
 }
 
 /// Control-plane snapshot compiler wrapping [`ossyra_policy::SnapshotCompiler`] with
-/// audit-record existence verification for promoted policies.
+/// targeted audit-record binding verification for promoted policies.
 pub struct ControlPlaneCompiler;
 
 impl ControlPlaneCompiler {
-    /// Verifies approval audit record existence for promoted policies and compiles an immutable
+    /// Verifies approval audit record existence and full binding (`action`, `target_kind`,
+    /// `target_id`, `actor`) for promoted policies and compiles an immutable
     /// [`CompiledRuntimeSnapshot`].
-    pub fn compile(
+    pub fn compile<L: ApprovalAuditLookup + ?Sized>(
         inventory: ResolvedInventory,
         policies: Vec<(SecurityPolicy, PolicyVersion)>,
-        existing_audit_ids: &BTreeSet<AuditRecordId>,
+        audit_lookup: &L,
         is_canary: bool,
         generation: u64,
         compiled_at: Timestamp,
@@ -68,15 +99,46 @@ impl ControlPlaneCompiler {
                     version.provenance,
                     Provenance::Inferred | Provenance::Imported | Provenance::Observed
                 );
-            if needs_verified_audit
-                && let Some(approval) = &version.approval
-                && !existing_audit_ids.contains(&approval.approval_audit_id)
-            {
-                return Err(CompilerError::MissingApprovalAuditRecord {
-                    policy_id: policy.id,
-                    version_id: version.id,
-                    audit_id: approval.approval_audit_id,
-                });
+            if needs_verified_audit && let Some(approval) = &version.approval {
+                let record = audit_lookup
+                    .get_audit_record(approval.approval_audit_id)?
+                    .ok_or(CompilerError::MissingApprovalAuditRecord {
+                        policy_id: policy.id,
+                        version_id: version.id,
+                        audit_id: approval.approval_audit_id,
+                    })?;
+                if record.action != "policy.approve" {
+                    return Err(CompilerError::InvalidApprovalAuditBinding {
+                        policy_id: policy.id,
+                        version_id: version.id,
+                        audit_id: approval.approval_audit_id,
+                        reason: "audit record action must be 'policy.approve'",
+                    });
+                }
+                if record.target_kind != "policy_version" {
+                    return Err(CompilerError::InvalidApprovalAuditBinding {
+                        policy_id: policy.id,
+                        version_id: version.id,
+                        audit_id: approval.approval_audit_id,
+                        reason: "audit record target_kind must be 'policy_version'",
+                    });
+                }
+                if record.target_id != version.id.to_string() {
+                    return Err(CompilerError::InvalidApprovalAuditBinding {
+                        policy_id: policy.id,
+                        version_id: version.id,
+                        audit_id: approval.approval_audit_id,
+                        reason: "audit record target_id must match PolicyVersionId",
+                    });
+                }
+                if record.actor != approval.approved_by {
+                    return Err(CompilerError::InvalidApprovalAuditBinding {
+                        policy_id: policy.id,
+                        version_id: version.id,
+                        audit_id: approval.approval_audit_id,
+                        reason: "audit record actor must match ApprovalRecord.approved_by",
+                    });
+                }
             }
         }
 
@@ -94,23 +156,14 @@ impl ControlPlaneCompiler {
     }
 }
 
-/// Coordinates two-phase TLS reload + snapshot compilation + atomic publication:
-/// 1. `TlsReloader::stage_and_validate` for all TLS-enabled listeners.
-/// 2. Compile candidate `CompiledRuntimeSnapshot` (on failure, staged TLS bundles drop uncommitted).
-/// 3. `SnapshotPublisher::publish` + update `DataPlaneHealthView` generation.
-/// 4. `TlsReloader::commit` for all staged TLS bundles.
-pub fn compile_and_publish_with_tls(
-    req: CompileAndPublishRequest<'_>,
-    publisher: &SnapshotPublisher,
-    health_view: &DataPlaneHealthView,
-) -> Result<Arc<CompiledRuntimeSnapshot>, CompilerError> {
-    // Keep bootstrap reference explicitly acknowledged for caller contracts.
-    let _ = req.bootstrap;
-
-    // Phase 1: Stage & validate all TLS bundles BEFORE compiling/swapping snapshot.
-    let mut staged_bundles: Vec<StagedTlsBundle> = Vec::new();
-    if let Some(reloader) = req.tls_reloader {
-        for listener in &req.inventory.listeners {
+/// Stages and validates TLS bundles for all TLS-enabled listeners without mutating live TLS.
+pub fn stage_tls_bundles(
+    listeners: &[ListenerConfig],
+    tls_reloader: Option<&Arc<dyn TlsReloader>>,
+) -> Result<Vec<StagedTlsBundle>, CompilerError> {
+    let mut staged_bundles = Vec::new();
+    if let Some(reloader) = tls_reloader {
+        for listener in listeners {
             if let Some(tls_cfg) = &listener.runtime.tls {
                 let staged = reloader.stage_and_validate(
                     listener.bootstrap.id,
@@ -121,28 +174,48 @@ pub fn compile_and_publish_with_tls(
             }
         }
     }
+    Ok(staged_bundles)
+}
 
-    // Phase 2: Compile candidate snapshot. If this fails, `staged_bundles` drops automatically
-    // (RAII) without calling `commit`, leaving live TLS and LKG snapshot untouched.
-    let compiled = ControlPlaneCompiler::compile(
-        req.inventory,
-        req.policies,
-        req.existing_audit_ids,
-        req.is_canary,
-        0, // SnapshotPublisher::publish assigns the authoritative monotonic generation.
-        req.compiled_at,
-    )?;
-
-    // Phase 3: Atomically publish snapshot and update live health view generation.
-    let published = publisher.publish(compiled);
-    health_view.set_snapshot_generation(published.metadata.generation);
-
-    // Phase 4: Commit pre-validated staged TLS bundles.
-    if let Some(reloader) = req.tls_reloader {
+/// Atomically commits previously staged TLS bundles.
+pub fn commit_tls_bundles(
+    staged_bundles: Vec<StagedTlsBundle>,
+    tls_reloader: Option<&Arc<dyn TlsReloader>>,
+) {
+    if let Some(reloader) = tls_reloader {
         for staged in staged_bundles {
             reloader.commit(staged);
         }
     }
+}
+
+/// Coordinates two-phase TLS reload + snapshot compilation + atomic publication:
+/// 1. `TlsReloader::stage_and_validate` for all TLS-enabled listeners.
+/// 2. Compile candidate `CompiledRuntimeSnapshot` (on failure, staged TLS bundles drop uncommitted).
+/// 3. `SnapshotPublisher::publish` + update `DataPlaneHealthView` generation.
+/// 4. `TlsReloader::commit` for all staged TLS bundles.
+pub fn compile_and_publish_with_tls<L: ApprovalAuditLookup + ?Sized>(
+    req: CompileAndPublishRequest<'_, L>,
+    publisher: &SnapshotPublisher,
+    health_view: &DataPlaneHealthView,
+) -> Result<Arc<CompiledRuntimeSnapshot>, CompilerError> {
+    let _ = req.bootstrap;
+
+    let staged_bundles = stage_tls_bundles(&req.inventory.listeners, req.tls_reloader)?;
+
+    let compiled = ControlPlaneCompiler::compile(
+        req.inventory,
+        req.policies,
+        req.audit_lookup,
+        req.is_canary,
+        0,
+        req.compiled_at,
+    )?;
+
+    let published = publisher.publish(compiled);
+    health_view.set_snapshot_generation(published.metadata.generation);
+
+    commit_tls_bundles(staged_bundles, req.tls_reloader);
 
     Ok(published)
 }
@@ -355,17 +428,19 @@ mod tests {
     }
 
     #[test]
-    fn compiler_requires_persisted_audit_record_for_promoted_inferred_policy() {
-        let now = Timestamp::from_epoch_millis(1_700_000_000_000);
-        let audit_id = AuditRecordId::new();
-        let (policy, version) = promoted_inferred_policy(audit_id);
+    fn compiler_requires_persisted_audit_record_and_full_binding_for_promoted_inferred_policy() {
+        use ossyra_storage::NewAuditEntry;
 
-        // Missing from audit_ids -> rejected!
-        let empty_audits = BTreeSet::new();
+        let now = Timestamp::from_epoch_millis(1_700_000_000_000);
+        let mut storage = SqliteStorage::open_in_memory().unwrap();
+        let fake_audit_id = AuditRecordId::new();
+        let (policy, mut version) = promoted_inferred_policy(fake_audit_id);
+
+        // 1. Missing audit record -> MissingApprovalAuditRecord
         let err = ControlPlaneCompiler::compile(
             valid_inventory_with_tls(),
             vec![(policy.clone(), version.clone())],
-            &empty_audits,
+            &storage,
             false,
             1,
             now,
@@ -376,30 +451,113 @@ mod tests {
             CompilerError::MissingApprovalAuditRecord {
                 audit_id: missing,
                 ..
-            } if missing == audit_id
+            } if missing == fake_audit_id
         ));
 
-        // Present in audit_ids -> compiles cleanly!
-        let valid_audits = BTreeSet::from([audit_id]);
+        // 2. Wrong action ('route.upsert' instead of 'policy.approve') -> InvalidApprovalAuditBinding
+        let wrong_action = storage
+            .append_audit_record(&NewAuditEntry {
+                actor: ActorRef::new("operator", "alice"),
+                action: "route.upsert".to_owned(),
+                target_kind: "policy_version".to_owned(),
+                target_id: version.id.to_string(),
+                timestamp: now,
+                payload_json: "{}".to_owned(),
+            })
+            .unwrap();
+        version.approval.as_mut().unwrap().approval_audit_id = wrong_action.id;
+        assert!(matches!(
+            ControlPlaneCompiler::compile(
+                valid_inventory_with_tls(),
+                vec![(policy.clone(), version.clone())],
+                &storage,
+                false,
+                1,
+                now,
+            ),
+            Err(CompilerError::InvalidApprovalAuditBinding { .. })
+        ));
+
+        // 3. Wrong target_id (different PolicyVersionId) -> InvalidApprovalAuditBinding
+        let wrong_target = storage
+            .append_audit_record(&NewAuditEntry {
+                actor: ActorRef::new("operator", "alice"),
+                action: "policy.approve".to_owned(),
+                target_kind: "policy_version".to_owned(),
+                target_id: PolicyVersionId::new().to_string(),
+                timestamp: now,
+                payload_json: "{}".to_owned(),
+            })
+            .unwrap();
+        version.approval.as_mut().unwrap().approval_audit_id = wrong_target.id;
+        assert!(matches!(
+            ControlPlaneCompiler::compile(
+                valid_inventory_with_tls(),
+                vec![(policy.clone(), version.clone())],
+                &storage,
+                false,
+                1,
+                now,
+            ),
+            Err(CompilerError::InvalidApprovalAuditBinding { .. })
+        ));
+
+        // 4. Wrong actor -> InvalidApprovalAuditBinding
+        let wrong_actor = storage
+            .append_audit_record(&NewAuditEntry {
+                actor: ActorRef::new("operator", "bob"),
+                action: "policy.approve".to_owned(),
+                target_kind: "policy_version".to_owned(),
+                target_id: version.id.to_string(),
+                timestamp: now,
+                payload_json: "{}".to_owned(),
+            })
+            .unwrap();
+        version.approval.as_mut().unwrap().approval_audit_id = wrong_actor.id;
+        assert!(matches!(
+            ControlPlaneCompiler::compile(
+                valid_inventory_with_tls(),
+                vec![(policy.clone(), version.clone())],
+                &storage,
+                false,
+                1,
+                now,
+            ),
+            Err(CompilerError::InvalidApprovalAuditBinding { .. })
+        ));
+
+        // 5. Full valid binding -> compiles cleanly!
+        let valid_rec = storage
+            .append_audit_record(&NewAuditEntry {
+                actor: ActorRef::new("operator", "alice"),
+                action: "policy.approve".to_owned(),
+                target_kind: "policy_version".to_owned(),
+                target_id: version.id.to_string(),
+                timestamp: now,
+                payload_json: "{}".to_owned(),
+            })
+            .unwrap();
+        version.approval.as_mut().unwrap().approval_audit_id = valid_rec.id;
         let compiled = ControlPlaneCompiler::compile(
             valid_inventory_with_tls(),
             vec![(policy, version)],
-            &valid_audits,
+            &storage,
             false,
             1,
             now,
         )
-        .expect("should compile when approval audit record exists");
+        .expect("should compile when approval audit record matches all bindings");
         assert_eq!(compiled.metadata.policy_versions.len(), 1);
     }
 
     #[test]
     fn two_phase_tls_reload_drops_staged_bundle_and_retains_lkg_on_compile_failure() {
         let now = Timestamp::from_epoch_millis(1_700_000_000_000);
+        let storage = SqliteStorage::open_in_memory().unwrap();
         let initial = ControlPlaneCompiler::compile(
             valid_inventory_with_tls(),
             vec![],
-            &BTreeSet::new(),
+            &storage,
             false,
             1,
             now,
@@ -422,7 +580,7 @@ mod tests {
                 bootstrap: &BootstrapConfig::default(),
                 inventory: bad_inv,
                 policies: vec![],
-                existing_audit_ids: &BTreeSet::new(),
+                audit_lookup: &storage,
                 is_canary: false,
                 compiled_at: now,
                 tls_reloader: Some(&reloader_dyn),
@@ -441,10 +599,11 @@ mod tests {
     #[test]
     fn two_phase_tls_reload_commits_after_successful_publish() {
         let now = Timestamp::from_epoch_millis(1_700_000_000_000);
+        let storage = SqliteStorage::open_in_memory().unwrap();
         let initial = ControlPlaneCompiler::compile(
             valid_inventory_with_tls(),
             vec![],
-            &BTreeSet::new(),
+            &storage,
             false,
             1,
             now,
@@ -463,7 +622,7 @@ mod tests {
                 bootstrap: &BootstrapConfig::default(),
                 inventory: valid_inventory_with_tls(),
                 policies: vec![],
-                existing_audit_ids: &BTreeSet::new(),
+                audit_lookup: &storage,
                 is_canary: false,
                 compiled_at: now,
                 tls_reloader: Some(&reloader_dyn),

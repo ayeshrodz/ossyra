@@ -33,12 +33,14 @@ pub mod config_loader;
 pub mod service;
 
 pub use compiler::{
-    CompileAndPublishRequest, CompilerError, ControlPlaneCompiler, compile_and_publish_with_tls,
+    ApprovalAuditLookup, CompileAndPublishRequest, CompilerError, ControlPlaneCompiler,
+    commit_tls_bundles, compile_and_publish_with_tls, stage_tls_bundles,
 };
 pub use config_loader::{
     ConfigError, ResolvedInventory, StaticProxyConfig, check_external_intelligence_egress,
     load_bootstrap_file, load_bootstrap_toml, load_static_config_file, load_static_config_toml,
     validate_and_merge_config, validate_intelligence_egress_mutation,
+    validate_listener_bootstrap_immutability,
 };
 pub use service::{
     ControlPlaneError, ControlPlaneService, ControlPlaneStatus, InventoryCounts,

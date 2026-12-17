@@ -13,15 +13,15 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use ossyra_domain::{
-    Application, ApplicationId, ApprovalRecord, ConfigOrigin, PolicyLifecycleState, PolicyVersion,
-    PolicyVersionId, Route, RouteId, SecurityEventCategory, SecurityEventId, SecurityPolicy,
-    SecurityPolicyId, Severity, Timestamp, Upstream, UpstreamId,
+    Application, ApplicationId, ApprovalRecord, AuditRecordId, ConfigOrigin, PolicyLifecycleState,
+    PolicyVersion, PolicyVersionId, Route, RouteId, SecurityEventCategory, SecurityEventId,
+    SecurityPolicy, SecurityPolicyId, Severity, Timestamp, Upstream, UpstreamId,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::audit::{
-    AuditChainStatus, NewAuditEntry, StoredAuditRecord, append_audit_record, list_audit_records,
-    verify_audit_chain,
+    AuditChainStatus, NewAuditEntry, StoredAuditRecord, append_audit_record,
+    get_audit_record_by_id, list_audit_records, verify_audit_chain,
 };
 use crate::error::StorageError;
 use crate::migrations::run_migrations;
@@ -487,6 +487,13 @@ impl SqliteStorage {
         append_audit_record(&mut self.conn, entry)
     }
 
+    pub fn get_audit_record(
+        &self,
+        id: AuditRecordId,
+    ) -> Result<Option<StoredAuditRecord>, StorageError> {
+        get_audit_record_by_id(&self.conn, id)
+    }
+
     pub fn list_audit_records(
         &self,
         after_seq: Option<u64>,
@@ -527,6 +534,51 @@ impl SqliteStorage {
             ],
         )?;
         Ok(())
+    }
+
+    /// Inserts a batch of persisted security events inside a single `IMMEDIATE` transaction.
+    pub fn insert_security_events_batch(
+        &mut self,
+        events: &[StoredSecurityEvent],
+    ) -> Result<usize, StorageError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        // Validate JSON payloads and serialize enum fields before opening transaction.
+        let mut prepared = Vec::with_capacity(events.len());
+        for event in events {
+            let _: serde_json::Value = serde_json::from_str(&event.payload_json)?;
+            let category = serde_json::to_string(&event.category)?;
+            let severity = serde_json::to_string(&event.severity)?;
+            prepared.push((event, category, severity));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO security_events (
+                    id, category, severity, application_id, route_id, policy_id, timestamp, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (event, category, severity) in prepared {
+                let changed = stmt.execute(params![
+                    event.id.to_string(),
+                    category,
+                    severity,
+                    event.application_id.map(|id| id.to_string()),
+                    event.route_id.map(|id| id.to_string()),
+                    event.policy_id.map(|id| id.to_string()),
+                    event.timestamp.as_epoch_nanos(),
+                    event.payload_json,
+                ])?;
+                inserted += changed;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     /// Lists persisted security events ordered by timestamp descending, bounded by `limit`.
