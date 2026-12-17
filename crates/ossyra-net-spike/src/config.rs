@@ -7,6 +7,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use rustls::{ClientConfig, ServerConfig};
 
+use crate::ssrf::{DnsResolver, SsrfPolicy};
+
 /// Bounds enforced on inbound HTTP request headers.
 #[derive(Clone, Copy, Debug)]
 pub struct HeaderLimits {
@@ -54,6 +56,16 @@ pub enum UpstreamTarget {
         server_name: String,
         client_config: Arc<ClientConfig>,
     },
+    /// HTTPS upstream using a single-lookup DNS-pinned validating connector enforcing D-01 SSRF
+    /// policy before dialing TCP, with TLS SNI/SAN validated against `tls_server_name`.
+    HttpsDnsPinned {
+        host: String,
+        port: u16,
+        tls_server_name: String,
+        client_config: Arc<ClientConfig>,
+        resolver: Arc<dyn DnsResolver>,
+        ssrf_policy: Arc<SsrfPolicy>,
+    },
 }
 
 /// Top-level configuration for [`crate::SpikeProxy`].
@@ -65,6 +77,7 @@ pub struct ProxyConfig {
     pub tls_handshake_timeout: Duration,
     pub h1_head_read_timeout: Duration,
     pub h2_max_concurrent_streams: u32,
+    pub require_sni: bool,
 }
 
 impl ProxyConfig {
@@ -78,6 +91,7 @@ impl ProxyConfig {
             tls_handshake_timeout: Duration::from_secs(5),
             h1_head_read_timeout: Duration::from_secs(5),
             h2_max_concurrent_streams: 128,
+            require_sni: true,
         }
     }
 }
