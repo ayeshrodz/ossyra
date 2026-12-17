@@ -481,6 +481,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ossyra-telemetry"
+version = "0.0.0"
+dependencies = [
+ "ossyra-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ossyra-test-harness"
 version = "0.0.0"
 dependencies = [

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ossyra-domain",
+    "crates/ossyra-telemetry",
     "crates/ossyra-test-harness",
     "crates/ossyra-net-spike",
 ]
