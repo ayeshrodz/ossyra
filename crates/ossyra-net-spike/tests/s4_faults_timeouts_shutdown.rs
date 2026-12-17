@@ -103,6 +103,7 @@ async fn s4_response_header_stall_and_tls_handshake_stall_map_to_504() {
             client_config: client_tls,
         },
     );
+    tls_cfg.connect_timeout = Duration::from_millis(120);
     tls_cfg.upstream_tls_handshake_timeout = Duration::from_millis(120);
     let tls_proxy = SpikeProxy::start(tls_cfg).await.expect("start tls proxy");
 
@@ -346,7 +347,8 @@ async fn s4_connect_timeout_maps_to_504() {
         },
     );
     cfg.connect_timeout = Duration::from_millis(80);
-    cfg.upstream_tls_handshake_timeout = Duration::from_millis(80);
+    // Keep TLS handshake timeout much larger so this genuinely proves `connect_timeout` fires.
+    cfg.upstream_tls_handshake_timeout = Duration::from_secs(5);
     let proxy = SpikeProxy::start(cfg).await.expect("start proxy");
 
     let req = b"GET /connect-to HTTP/1.1\r\nHost: to.ossyra.test\r\nConnection: close\r\n\r\n";
@@ -386,4 +388,41 @@ async fn s4_connect_timeout_maps_to_504() {
     assert_eq!(resp2.status_code, Some(504));
     assert!(resp2.body.is_empty());
     proxy2.shutdown().await;
+}
+
+#[tokio::test]
+async fn s4_slow_post_stalled_client_body_fails_closed_on_body_idle_timeout() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .expect("start upstream");
+    let mut cfg = ProxyConfig::new(
+        ListenerMode::PlaintextHttp1,
+        UpstreamTarget::Http1(upstream.addr()),
+    );
+    cfg.body_idle_timeout = Duration::from_millis(120);
+    let proxy = SpikeProxy::start(cfg).await.expect("start proxy");
+
+    // Send POST declaring 100 bytes but only write 5 bytes and stall.
+    let mut client = TcpStream::connect(proxy.addr()).await.expect("connect");
+    client
+        .write_all(
+            b"POST /slow-post HTTP/1.1\r\nHost: slow.ossyra.test\r\nContent-Length: 100\r\n\r\nhello",
+        )
+        .await
+        .expect("write partial post");
+
+    let mut out = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
+    assert!(
+        res.is_ok(),
+        "stalled Slow-POST upload must fail closed promptly via body_idle_timeout"
+    );
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        !text.contains("HTTP/1.1 200"),
+        "stalled Slow-POST must never succeed with 200 OK, got: {text:?}"
+    );
+
+    proxy.shutdown().await;
+    upstream.shutdown().await;
 }

@@ -31,7 +31,8 @@ use crate::http_hygiene::{
 };
 use crate::tls::{ConnectionContext, canonicalize_hostname, validate_sni_host_match};
 use crate::transport::{
-    BoxBody, BoxError, HyperUpstreamTransport, TransportError, UpstreamTimeouts, UpstreamTransport,
+    BoxBody, HyperUpstreamTransport, IdleTimeoutBody, TransportError, UpstreamTimeouts,
+    UpstreamTransport,
 };
 
 /// Result of [`SpikeProxyHandle::shutdown_graceful`].
@@ -152,6 +153,7 @@ impl SpikeProxy {
                         let limits = config.header_limits;
                         let tls_timeout = config.tls_handshake_timeout;
                         let head_timeout = config.h1_head_read_timeout;
+                        let body_idle_timeout = config.body_idle_timeout;
                         let h2_max_streams = config.h2_max_concurrent_streams;
                         let require_sni = config.require_sni;
                         let is_tls = mode.is_tls();
@@ -170,6 +172,7 @@ impl SpikeProxy {
                                         stream,
                                         limits,
                                         head_timeout,
+                                        body_idle_timeout,
                                         is_tls,
                                         require_sni,
                                         conn_ctx,
@@ -212,6 +215,7 @@ impl SpikeProxy {
                                                         require_sni,
                                                         ctx,
                                                         limits,
+                                                        body_idle_timeout,
                                                         t,
                                                         None,
                                                     )
@@ -237,6 +241,7 @@ impl SpikeProxy {
                                             tls_stream,
                                             limits,
                                             head_timeout,
+                                            body_idle_timeout,
                                             is_tls,
                                             require_sni,
                                             conn_ctx,
@@ -265,12 +270,14 @@ impl SpikeProxy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request<T: UpstreamTransport>(
     mut req: Request<Incoming>,
     is_tls: bool,
     require_sni: bool,
     conn_ctx: ConnectionContext,
     limits: HeaderLimits,
+    body_idle_timeout: Duration,
     transport: Arc<T>,
     h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
 ) -> Response<BoxBody> {
@@ -293,7 +300,8 @@ async fn handle_request<T: UpstreamTransport>(
         }
     }
 
-    let boxed_req = req.map(|b| b.map_err(BoxError::from).boxed_unsync());
+    // Bound stalled/Slow-POST downstream request bodies with `body_idle_timeout`.
+    let boxed_req = req.map(|b| IdleTimeoutBody::new(b, body_idle_timeout).boxed_unsync());
     match transport.send(boxed_req).await {
         Ok(mut resp) => {
             if let Some(ref rej) = h1_rejected
@@ -339,6 +347,7 @@ async fn serve_strict_h1<IO, T>(
     stream: IO,
     limits: HeaderLimits,
     head_timeout: Duration,
+    body_idle_timeout: Duration,
     is_tls: bool,
     require_sni: bool,
     conn_ctx: ConnectionContext,
@@ -369,7 +378,17 @@ async fn serve_strict_h1<IO, T>(
         let ctx = conn_ctx.clone();
         async move {
             Ok::<_, Infallible>(
-                handle_request(req, is_tls, require_sni, ctx, limits, t, Some(r)).await,
+                handle_request(
+                    req,
+                    is_tls,
+                    require_sni,
+                    ctx,
+                    limits,
+                    body_idle_timeout,
+                    t,
+                    Some(r),
+                )
+                .await,
             )
         }
     });

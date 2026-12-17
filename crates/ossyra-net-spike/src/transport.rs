@@ -169,14 +169,9 @@ impl Service<Uri> for DnsPinnedConnector {
         let port = self.port;
         let resolver = Arc::clone(&self.resolver);
         let policy = Arc::clone(&self.policy);
-        let timeout = self.connect_timeout;
+        let deadline = Instant::now() + self.connect_timeout;
         Box::pin(async move {
-            let resolved = resolver.resolve(&host).await?;
-            let validated = validate_dns_resolved_ips(&host, &resolved, port, &policy)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-            let pinned_addr = SocketAddr::new(validated[0], port);
-            let stream = match tokio::time::timeout(timeout, TcpStream::connect(pinned_addr)).await
-            {
+            let resolved = match tokio::time::timeout_at(deadline, resolver.resolve(&host)).await {
                 Ok(res) => res?,
                 Err(_) => {
                     return Err(std::io::Error::new(
@@ -185,6 +180,19 @@ impl Service<Uri> for DnsPinnedConnector {
                     ));
                 }
             };
+            let validated = validate_dns_resolved_ips(&host, &resolved, port, &policy)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let pinned_addr = SocketAddr::new(validated[0], port);
+            let stream =
+                match tokio::time::timeout_at(deadline, TcpStream::connect(pinned_addr)).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream connect timeout",
+                        ));
+                    }
+                };
             let _ = stream.set_nodelay(true);
             Ok(TokioIo::new(stream))
         })
@@ -193,14 +201,14 @@ impl Service<Uri> for DnsPinnedConnector {
 
 /// Streaming body wrapper enforcing an idle timeout between consecutive frames without
 /// bounding total transfer duration.
-struct IdleTimeoutBody<B> {
+pub(crate) struct IdleTimeoutBody<B> {
     inner: B,
     idle_timeout: Duration,
     sleep: Pin<Box<Sleep>>,
 }
 
 impl<B> IdleTimeoutBody<B> {
-    fn new(inner: B, idle_timeout: Duration) -> Self {
+    pub(crate) fn new(inner: B, idle_timeout: Duration) -> Self {
         Self {
             inner,
             idle_timeout,
@@ -313,7 +321,7 @@ impl HyperUpstreamTransport {
                     });
                 let wrapped = TimeoutConnector {
                     inner: https,
-                    timeout: timeouts.tls_handshake,
+                    timeout: timeouts.connect.saturating_add(timeouts.tls_handshake),
                 };
                 let client = Client::builder(TokioExecutor::new()).build(wrapped);
                 ClientKind::HttpsAlpn {
@@ -347,7 +355,7 @@ impl HyperUpstreamTransport {
                     .wrap_connector(connector);
                 let wrapped = TimeoutConnector {
                     inner: https,
-                    timeout: timeouts.tls_handshake,
+                    timeout: timeouts.connect.saturating_add(timeouts.tls_handshake),
                 };
                 let client = Client::builder(TokioExecutor::new()).build(wrapped);
                 ClientKind::HttpsDnsPinned {
