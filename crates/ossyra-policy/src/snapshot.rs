@@ -18,7 +18,9 @@ use crate::lifecycle::{
     PolicyLifecycleError, detect_same_scope_conflicts, validate_policy_for_scope,
 };
 use crate::provenance::{CompiledAction, CompiledEnforcedAction, ProvenanceError};
-use crate::router::{CompiledRouter, CompiledTrustedProxyMap, RouterCompileError};
+use crate::router::{
+    CompiledRouter, CompiledTrustedProxyMap, RouterCompileError, TrustedProxyCompileError,
+};
 
 /// Metadata describing an immutable [`CompiledRuntimeSnapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +93,8 @@ pub enum SnapshotCompileError {
     #[error(transparent)]
     Router(#[from] RouterCompileError),
     #[error(transparent)]
+    TrustedProxy(#[from] TrustedProxyCompileError),
+    #[error(transparent)]
     Policy(#[from] PolicyLifecycleError),
     #[error("policy version {version_id} does not belong to policy {policy_id}")]
     PolicyVersionMismatch {
@@ -145,7 +149,7 @@ impl SnapshotCompiler {
 
         let router = CompiledRouter::compile(&input.applications, &input.routes, &known_upstreams)?;
         let trusted_proxies =
-            CompiledTrustedProxyMap::compile(&input.listeners, &input.trusted_proxies);
+            CompiledTrustedProxyMap::compile(&input.listeners, &input.trusted_proxies)?;
 
         // Validate policies, check for duplicates, and run same-scope conflict detection.
         let mut seen_policies = BTreeSet::new();

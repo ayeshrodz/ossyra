@@ -23,7 +23,7 @@ pub use provenance::{
 };
 pub use router::{
     ClientIpResolution, CompiledRouteMatch, CompiledRouter, CompiledTrustedProxyMap,
-    RouteLookupResult, RouterCompileError,
+    RouteLookupResult, RouterCompileError, TrustedProxyCompileError,
 };
 pub use snapshot::{
     CompiledPolicy, CompiledRuntimeSnapshot, SnapshotCompileError, SnapshotCompileInput,

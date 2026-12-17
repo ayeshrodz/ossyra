@@ -276,7 +276,11 @@ fn apply_path_rewrite(
     request_path: &NormalizedPath,
 ) -> Result<NormalizedPath, PathError> {
     let Some(rewrite) = &matched.path_rewrite else {
-        return Ok(request_path.clone());
+        return if matched.allow_encoded_slashes {
+            Ok(request_path.clone())
+        } else {
+            NormalizedPath::parse(request_path.as_str())
+        };
     };
 
     let replacement = rewrite.replace_prefix.as_str();

@@ -305,8 +305,8 @@ pub fn detect_same_scope_conflicts(
 }
 
 /// Conservative overlap check: returns `false` only when the two conjunction lists are provably
-/// disjoint (e.g. disjoint method sets, disjoint exact paths, disjoint host patterns, or
-/// contradictory exact header values). Otherwise returns `true`.
+/// disjoint on single-valued request attributes (disjoint method sets, disjoint exact/prefix
+/// paths, or disjoint host patterns). Otherwise returns `true`.
 fn conditions_may_overlap(a: &[PolicyCondition], b: &[PolicyCondition]) -> bool {
     let fa = flatten_conjunction(a);
     let fb = flatten_conjunction(b);

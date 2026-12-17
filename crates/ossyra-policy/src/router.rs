@@ -1,7 +1,7 @@
 //! Deterministic virtual-host isolated router and per-listener trusted proxy IP extractor.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ossyra_domain::{
     Application, ApplicationId, ForwardedHeaderPolicy, ForwardedHeaderStrategy, HeaderPolicy,
@@ -389,6 +389,25 @@ struct CompiledListenerTrust {
     trusted_cidrs: Vec<IpCidr>,
 }
 
+/// Error returned when compiling a [`CompiledTrustedProxyMap`] fails.
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum TrustedProxyCompileError {
+    #[error("trusted proxy {proxy_id} must declare at least one CIDR")]
+    EmptyCidrs { proxy_id: TrustedProxyId },
+    #[error("trusted proxy {proxy_id} contains overly broad CIDR {cidr} (prefix_len must be >= 2)")]
+    OverlyBroadCidr {
+        proxy_id: TrustedProxyId,
+        cidr: IpCidr,
+    },
+    #[error("listener {listener_id} references unknown trusted proxy {proxy_id}")]
+    UnknownTrustedProxy {
+        listener_id: ListenerId,
+        proxy_id: TrustedProxyId,
+    },
+    #[error("duplicate trusted proxy id {proxy_id}")]
+    DuplicateTrustedProxy { proxy_id: TrustedProxyId },
+}
+
 /// Per-listener compiled trusted proxy CIDR map and forwarded-header policy.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledTrustedProxyMap {
@@ -396,21 +415,43 @@ pub struct CompiledTrustedProxyMap {
 }
 
 impl CompiledTrustedProxyMap {
-    /// Compiles listener runtime policies and static trusted proxy definitions.
-    #[must_use]
-    pub fn compile(listeners: &[ListenerRuntimePolicy], trusted_proxies: &[TrustedProxy]) -> Self {
-        let proxy_map: BTreeMap<TrustedProxyId, &[IpCidr]> = trusted_proxies
-            .iter()
-            .map(|p| (p.id, p.cidrs.as_slice()))
-            .collect();
+    /// Compiles and validates listener runtime policies and static trusted proxy definitions.
+    ///
+    /// Rejects empty CIDR lists, overly broad CIDRs (`prefix_len <= 1`, e.g. `0.0.0.0/0`, `::/0`),
+    /// duplicate proxy IDs, and dangling `trusted_proxy_ids` referenced by a listener.
+    pub fn compile(
+        listeners: &[ListenerRuntimePolicy],
+        trusted_proxies: &[TrustedProxy],
+    ) -> Result<Self, TrustedProxyCompileError> {
+        let mut proxy_map: BTreeMap<TrustedProxyId, &[IpCidr]> = BTreeMap::new();
+        for proxy in trusted_proxies {
+            if proxy.cidrs.is_empty() {
+                return Err(TrustedProxyCompileError::EmptyCidrs { proxy_id: proxy.id });
+            }
+            for &cidr in &proxy.cidrs {
+                if cidr.prefix_len() <= 1 {
+                    return Err(TrustedProxyCompileError::OverlyBroadCidr {
+                        proxy_id: proxy.id,
+                        cidr,
+                    });
+                }
+            }
+            if proxy_map.insert(proxy.id, proxy.cidrs.as_slice()).is_some() {
+                return Err(TrustedProxyCompileError::DuplicateTrustedProxy { proxy_id: proxy.id });
+            }
+        }
 
         let mut by_listener = BTreeMap::new();
         for listener in listeners {
             let mut cidrs = Vec::new();
-            for proxy_id in &listener.trusted_proxy_ids {
-                if let Some(proxy_cidrs) = proxy_map.get(proxy_id) {
-                    cidrs.extend_from_slice(proxy_cidrs);
-                }
+            for &proxy_id in &listener.trusted_proxy_ids {
+                let proxy_cidrs = proxy_map.get(&proxy_id).ok_or(
+                    TrustedProxyCompileError::UnknownTrustedProxy {
+                        listener_id: listener.listener_id,
+                        proxy_id,
+                    },
+                )?;
+                cidrs.extend_from_slice(proxy_cidrs);
             }
             by_listener.insert(
                 listener.listener_id,
@@ -421,7 +462,7 @@ impl CompiledTrustedProxyMap {
             );
         }
 
-        Self { by_listener }
+        Ok(Self { by_listener })
     }
 
     /// Resolves the effective client IP for `listener_id` given the peer IP and raw forwarded headers.
@@ -463,12 +504,16 @@ impl CompiledTrustedProxyMap {
             };
         }
 
-        // Walk right-to-left up to `max_hops`, skipping trusted proxies, returning the first
-        // untrusted hop (or the leftmost inspected hop if all inspected hops are trusted).
+        // Walk right-to-left up to `max_hops`, halting immediately on any invalid/unknown hop
+        // (`None`) so malformed hops fail closed to the last valid selected IP (`canonical_peer`
+        // if the rightmost hop is invalid).
         let max_hops = usize::from(entry.policy.max_hops);
         let mut selected = canonical_peer;
         for hop in hops.into_iter().rev().take(max_hops) {
-            let canon_hop = canonicalize_ip(hop);
+            let Some(ip) = hop else {
+                break;
+            };
+            let canon_hop = canonicalize_ip(ip);
             selected = canon_hop;
             if !entry
                 .trusted_cidrs
@@ -487,21 +532,20 @@ impl CompiledTrustedProxyMap {
     }
 }
 
-fn parse_forwarded_ips(strategy: ForwardedHeaderStrategy, headers: &[&str]) -> Vec<IpAddr> {
+fn parse_forwarded_ips(strategy: ForwardedHeaderStrategy, headers: &[&str]) -> Vec<Option<IpAddr>> {
     let mut out = Vec::new();
     match strategy {
         ForwardedHeaderStrategy::XForwardedFor => {
             for hdr in headers {
                 for part in hdr.split(',') {
-                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                        out.push(ip);
-                    }
+                    out.push(part.trim().parse::<IpAddr>().ok());
                 }
             }
         }
         ForwardedHeaderStrategy::Rfc7239Forwarded => {
             for hdr in headers {
                 for element in hdr.split(',') {
+                    let mut parsed_for: Option<Option<IpAddr>> = None;
                     for param in element.split(';') {
                         let Some((k, v)) = param.trim().split_once('=') else {
                             continue;
@@ -509,10 +553,14 @@ fn parse_forwarded_ips(strategy: ForwardedHeaderStrategy, headers: &[&str]) -> V
                         if !k.trim().eq_ignore_ascii_case("for") {
                             continue;
                         }
-                        if let Some(ip) = parse_rfc7239_for_value(v.trim()) {
-                            out.push(ip);
+                        if parsed_for.is_some() {
+                            // Duplicate `for=` in the same forwarded element -> fail closed.
+                            parsed_for = Some(None);
+                            break;
                         }
+                        parsed_for = Some(parse_rfc7239_for_value(v.trim()));
                     }
+                    out.push(parsed_for.flatten());
                 }
             }
         }
@@ -521,38 +569,53 @@ fn parse_forwarded_ips(strategy: ForwardedHeaderStrategy, headers: &[&str]) -> V
 }
 
 fn parse_rfc7239_for_value(raw: &str) -> Option<IpAddr> {
-    let unquoted = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
+    let unquoted = if raw.starts_with('"') || raw.ends_with('"') {
+        raw.strip_prefix('"')?.strip_suffix('"')?
+    } else {
+        raw
+    };
     if let Some(rest) = unquoted.strip_prefix('[') {
         let end = rest.find(']')?;
-        return rest[..end].parse::<IpAddr>().ok();
+        let v6: Ipv6Addr = rest[..end].parse().ok()?;
+        let trailing = &rest[end + 1..];
+        if trailing.is_empty() {
+            return Some(IpAddr::V6(v6));
+        }
+        let port_str = trailing.strip_prefix(':')?;
+        let _port: u16 = port_str.parse().ok()?;
+        return Some(IpAddr::V6(v6));
     }
-    if let Ok(ip) = unquoted.parse::<IpAddr>() {
-        return Some(ip);
+    if let Ok(v4) = unquoted.parse::<Ipv4Addr>() {
+        return Some(IpAddr::V4(v4));
     }
-    // IPv4 with port, e.g. 203.0.113.5:44321
-    let (host, _port) = unquoted.rsplit_once(':')?;
-    host.parse::<IpAddr>().ok()
+    // IPv4 with explicit port, e.g. 203.0.113.5:44321
+    let (host, port_str) = unquoted.rsplit_once(':')?;
+    let v4: Ipv4Addr = host.parse().ok()?;
+    let _port: u16 = port_str.parse().ok()?;
+    Some(IpAddr::V4(v4))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn rfc7239_forwarded_extracts_ipv4_and_bracketed_ipv6() {
+    fn rfc7239_forwarded_extracts_ipv4_and_bracketed_ipv6_and_rejects_malformed() {
         let ips = parse_forwarded_ips(
             ForwardedHeaderStrategy::Rfc7239Forwarded,
-            &["for=203.0.113.5:1234, for=\"[2001:db8::1]:443\";proto=https"],
+            &[
+                "for=203.0.113.5:1234, for=\"[2001:db8::1]:443\";proto=https, for=unknown, for=\"[1.2.3.4]\", for=\"[2001:db8::1]garbage\", for=203.0.113.5:99999",
+            ],
         );
         assert_eq!(
             ips,
             vec![
-                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
-                IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+                Some(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())),
+                None,
+                None,
+                None,
+                None,
             ]
         );
     }

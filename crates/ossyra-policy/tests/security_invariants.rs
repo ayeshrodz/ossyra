@@ -18,8 +18,8 @@ use ossyra_policy::{
     CompiledRouter, CompiledTrustedProxyMap, EvaluationDecision, EvaluationRequest,
     PolicyLifecycleError, ProvenanceError, RouteLookupResult, SnapshotCompileError,
     SnapshotCompileInput, SnapshotCompiler, SnapshotPublisher, SnapshotRollbackError,
-    TransitionContext, detect_same_scope_conflicts, evaluate, validate_policy_for_scope,
-    validate_transition,
+    TransitionContext, TrustedProxyCompileError, detect_same_scope_conflicts, evaluate,
+    validate_policy_for_scope, validate_transition,
 };
 
 fn ts(secs: i64) -> Timestamp {
@@ -487,7 +487,7 @@ fn trusted_proxy_map_blocks_untrusted_spoofing_and_extracts_right_to_left() {
         source_path: "ossyra.toml".to_owned(),
     };
 
-    let map = CompiledTrustedProxyMap::compile(&[listener], &[proxy]);
+    let map = CompiledTrustedProxyMap::compile(&[listener], &[proxy]).expect("compile proxy map");
 
     // Untrusted peer cannot spoof XFF.
     let spoofed = map.extract_client_ip(
@@ -1283,5 +1283,192 @@ fn provenance_allowlists_only_explicit_human_actor_kinds_for_inferred_and_import
             .is_ok(),
             "actor kind '{allowed_kind}' must be allowed to promote Imported policies"
         );
+    }
+}
+
+#[test]
+fn trusted_proxy_halts_fail_closed_on_malformed_or_unknown_forwarded_hops() {
+    let listener_xff_id = ListenerId::new();
+    let listener_rfc_id = ListenerId::new();
+    let proxy_id = TrustedProxyId::new();
+
+    let listener_xff = ListenerRuntimePolicy {
+        listener_id: listener_xff_id,
+        tls: None,
+        limits: ListenerLimits::default(),
+        timeouts: ListenerTimeouts::default(),
+        forwarded_header_policy: ForwardedHeaderPolicy {
+            header_strategy: ForwardedHeaderStrategy::XForwardedFor,
+            max_hops: 3,
+            strip_untrusted_forwarded_headers: true,
+        },
+        trusted_proxy_ids: vec![proxy_id],
+    };
+    let listener_rfc = ListenerRuntimePolicy {
+        listener_id: listener_rfc_id,
+        tls: None,
+        limits: ListenerLimits::default(),
+        timeouts: ListenerTimeouts::default(),
+        forwarded_header_policy: ForwardedHeaderPolicy {
+            header_strategy: ForwardedHeaderStrategy::Rfc7239Forwarded,
+            max_hops: 3,
+            strip_untrusted_forwarded_headers: true,
+        },
+        trusted_proxy_ids: vec![proxy_id],
+    };
+    let proxy = TrustedProxy {
+        id: proxy_id,
+        name: "edge-lb".to_owned(),
+        cidrs: vec![IpCidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap()],
+        source_path: "ossyra.toml".to_owned(),
+    };
+
+    let map = CompiledTrustedProxyMap::compile(&[listener_xff, listener_rfc], &[proxy])
+        .expect("compile proxy map");
+    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+    // Spoofed XFF with invalid rightmost hop must fail closed to peer IP (not skip to 203.0.113.5).
+    let res_xff = map.extract_client_ip(listener_xff_id, peer, &["203.0.113.5, garbage"]);
+    assert_eq!(res_xff.client_ip, peer);
+
+    // Spoofed RFC 7239 with for=unknown rightmost hop must fail closed to peer IP.
+    let res_rfc_unknown =
+        map.extract_client_ip(listener_rfc_id, peer, &["for=203.0.113.5, for=unknown"]);
+    assert_eq!(res_rfc_unknown.client_ip, peer);
+
+    // Bracketed IPv4 and trailing garbage after IPv6 bracket must be rejected (fail closed to peer).
+    let res_rfc_v4_bracket = map.extract_client_ip(
+        listener_rfc_id,
+        peer,
+        &["for=203.0.113.5, for=\"[1.2.3.4]\""],
+    );
+    assert_eq!(res_rfc_v4_bracket.client_ip, peer);
+
+    let res_rfc_v6_garbage = map.extract_client_ip(
+        listener_rfc_id,
+        peer,
+        &["for=203.0.113.5, for=\"[2001:db8::1]garbage\""],
+    );
+    assert_eq!(res_rfc_v6_garbage.client_ip, peer);
+}
+
+#[test]
+fn evaluator_rejects_encoded_slash_when_route_disallows_it_without_path_rewrite() {
+    let up = make_upstream("svc");
+    let app = make_app("app", &["app.example.com"], Some(up.id));
+    let route = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/items").unwrap()),
+        &[HttpMethod::Get],
+    );
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+
+    let encoded_path = NormalizedPath::parse_with_encoded_slash_opt_in("/items/a%2Fb").unwrap();
+    let decision = evaluate(
+        &snapshot,
+        &EvaluationRequest {
+            host: "app.example.com",
+            path: &encoded_path,
+            method: &HttpMethod::Get,
+            headers: &[],
+            now: ts(150),
+        },
+    );
+    assert!(matches!(
+        decision,
+        EvaluationDecision::InvalidRewrittenPath { .. }
+    ));
+}
+
+#[test]
+fn trusted_proxy_compile_rejects_empty_cidrs_unknown_id_and_overly_broad_cidrs() {
+    let listener_id = ListenerId::new();
+    let proxy_id = TrustedProxyId::new();
+    let missing_id = TrustedProxyId::new();
+
+    let base_listener = |ids: Vec<TrustedProxyId>| ListenerRuntimePolicy {
+        listener_id,
+        tls: None,
+        limits: ListenerLimits::default(),
+        timeouts: ListenerTimeouts::default(),
+        forwarded_header_policy: ForwardedHeaderPolicy::default(),
+        trusted_proxy_ids: ids,
+    };
+
+    // 1. Empty cidrs rejected.
+    let empty_proxy = TrustedProxy {
+        id: proxy_id,
+        name: "empty".to_owned(),
+        cidrs: vec![],
+        source_path: "ossyra.toml".to_owned(),
+    };
+    assert!(matches!(
+        CompiledTrustedProxyMap::compile(&[base_listener(vec![proxy_id])], &[empty_proxy]),
+        Err(TrustedProxyCompileError::EmptyCidrs { proxy_id: id }) if id == proxy_id
+    ));
+
+    // 2. Unknown trusted_proxy_id rejected.
+    let valid_proxy = TrustedProxy {
+        id: proxy_id,
+        name: "valid".to_owned(),
+        cidrs: vec![IpCidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap()],
+        source_path: "ossyra.toml".to_owned(),
+    };
+    assert!(matches!(
+        CompiledTrustedProxyMap::compile(
+            &[base_listener(vec![missing_id])],
+            std::slice::from_ref(&valid_proxy)
+        ),
+        Err(TrustedProxyCompileError::UnknownTrustedProxy {
+            listener_id: lid,
+            proxy_id: pid,
+        }) if lid == listener_id && pid == missing_id
+    ));
+
+    // 3. Overly broad CIDRs (0.0.0.0/0, 0.0.0.0/1, ::/0) rejected — including via SnapshotCompiler.
+    for broad in [
+        IpCidr::v4(Ipv4Addr::UNSPECIFIED, 0).unwrap(),
+        IpCidr::v4(Ipv4Addr::UNSPECIFIED, 1).unwrap(),
+        IpCidr::v6(std::net::Ipv6Addr::UNSPECIFIED, 0).unwrap(),
+    ] {
+        let broad_proxy = TrustedProxy {
+            id: proxy_id,
+            name: "broad".to_owned(),
+            cidrs: vec![broad],
+            source_path: "ossyra.toml".to_owned(),
+        };
+        assert!(matches!(
+            CompiledTrustedProxyMap::compile(
+                &[base_listener(vec![proxy_id])],
+                std::slice::from_ref(&broad_proxy)
+            ),
+            Err(TrustedProxyCompileError::OverlyBroadCidr { .. })
+        ));
+        assert!(matches!(
+            SnapshotCompiler::compile(
+                SnapshotCompileInput {
+                    listeners: vec![base_listener(vec![proxy_id])],
+                    trusted_proxies: vec![broad_proxy],
+                    ..Default::default()
+                },
+                1,
+                ts(100),
+            ),
+            Err(SnapshotCompileError::TrustedProxy(
+                TrustedProxyCompileError::OverlyBroadCidr { .. }
+            ))
+        ));
     }
 }
