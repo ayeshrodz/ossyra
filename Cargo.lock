@@ -529,6 +529,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ossyra-policy"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "ossyra-domain",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "ossyra-storage"
 version = "0.0.0"
 dependencies = [
