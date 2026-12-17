@@ -5,11 +5,18 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
 use ossyra_domain::{
     Application, ApplicationId, ApprovalRecord, ConfigOrigin, PolicyLifecycleState, PolicyVersion,
     PolicyVersionId, Route, RouteId, SecurityPolicy, SecurityPolicyId, Upstream, UpstreamId,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::audit::{
     AuditChainStatus, NewAuditEntry, StoredAuditRecord, append_audit_record, list_audit_records,
@@ -24,11 +31,16 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// Opens or creates a file-backed SQLite database, configures WAL pragmas, and runs migrations.
+    /// Opens or creates a file-backed SQLite database, enforces Unix `0600` file permissions
+    /// (failing closed on overly permissive existing DB files), configures WAL pragmas,
+    /// runs migrations, and tightens `-wal`/`-shm` companion files to `0600` when present.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        prepare_and_check_db_file_permissions(path)?;
         let mut conn = Connection::open(path)?;
         configure_pragmas(&conn)?;
         run_migrations(&mut conn)?;
+        tighten_wal_companion_permissions(path)?;
         Ok(Self { conn })
     }
 
@@ -368,17 +380,20 @@ impl SqliteStorage {
         &self,
         id: PolicyVersionId,
     ) -> Result<Option<PolicyVersion>, StorageError> {
-        let payload: Option<String> = self
+        let row: Option<(String, String, String, String)> = self
             .conn
             .query_row(
-                "SELECT payload_json FROM policy_versions WHERE id = ?1",
+                "SELECT id, policy_id, content_digest, payload_json
+                 FROM policy_versions
+                 WHERE id = ?1",
                 params![id.to_string()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        payload
-            .map(|json| parse_and_validate_policy_version(&json))
-            .transpose()
+        row.map(|(col_id, col_policy_id, col_digest, json)| {
+            parse_and_verify_policy_version_row(&col_id, &col_policy_id, &col_digest, &json)
+        })
+        .transpose()
     }
 
     pub fn list_policy_versions_for_policy(
@@ -386,39 +401,77 @@ impl SqliteStorage {
         policy_id: SecurityPolicyId,
     ) -> Result<Vec<PolicyVersion>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM policy_versions WHERE policy_id = ?1 ORDER BY version ASC",
+            "SELECT id, policy_id, content_digest, payload_json
+             FROM policy_versions
+             WHERE policy_id = ?1
+             ORDER BY version ASC",
         )?;
-        let rows = stmt.query_map(params![policy_id.to_string()], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![policy_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(parse_and_validate_policy_version(&row?)?);
+            let (col_id, col_policy_id, col_digest, json) = row?;
+            out.push(parse_and_verify_policy_version_row(
+                &col_id,
+                &col_policy_id,
+                &col_digest,
+                &json,
+            )?);
         }
         Ok(out)
     }
 
-    /// Updates only the lifecycle state and optional approval metadata of a [`PolicyVersion`],
-    /// preserving its immutable specification and `content_digest`.
+    /// Updates only the lifecycle state and optional approval metadata of a [`PolicyVersion`]
+    /// inside an `IMMEDIATE` transaction, preserving its immutable specification and
+    /// `content_digest` and rejecting attempts to overwrite an already-attached [`ApprovalRecord`].
     pub fn update_policy_version_lifecycle(
-        &self,
+        &mut self,
         id: PolicyVersionId,
         state: PolicyLifecycleState,
         approval: Option<ApprovalRecord>,
     ) -> Result<bool, StorageError> {
-        let Some(mut version) = self.get_policy_version(id)? else {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, policy_id, content_digest, payload_json
+                 FROM policy_versions
+                 WHERE id = ?1",
+                params![id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((col_id, col_policy_id, col_digest, json)) = existing else {
             return Ok(false);
         };
-        version.lifecycle_state = state;
+        let mut version =
+            parse_and_verify_policy_version_row(&col_id, &col_policy_id, &col_digest, &json)?;
         if let Some(approval_record) = approval {
+            if version.approval.is_some() {
+                return Err(StorageError::Validation(
+                    "cannot overwrite an already-attached approval record on PolicyVersion"
+                        .to_owned(),
+                ));
+            }
             version.approval = Some(approval_record);
         }
+        version.lifecycle_state = state;
         let lifecycle_state = serde_json::to_string(&version.lifecycle_state)?;
         let payload = serde_json::to_string(&version)?;
-        let changed = self.conn.execute(
+        let changed = tx.execute(
             "UPDATE policy_versions
              SET lifecycle_state = ?1, payload_json = ?2
              WHERE id = ?3",
             params![lifecycle_state, payload, id.to_string()],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -478,11 +531,93 @@ fn deserialize_row<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn parse_and_validate_policy_version(json: &str) -> Result<PolicyVersion, StorageError> {
+fn parse_and_verify_policy_version_row(
+    col_id: &str,
+    col_policy_id: &str,
+    col_content_digest: &str,
+    json: &str,
+) -> Result<PolicyVersion, StorageError> {
     let version: PolicyVersion = deserialize_row("policy_versions", json)?;
     version.validate().map_err(|e| StorageError::InvalidRow {
         table: "policy_versions",
         detail: e.to_string(),
     })?;
+    if version.id.to_string() != col_id {
+        return Err(StorageError::InvalidRow {
+            table: "policy_versions",
+            detail: format!(
+                "indexed id '{col_id}' does not match payload id '{}'",
+                version.id
+            ),
+        });
+    }
+    if version.policy_id.to_string() != col_policy_id {
+        return Err(StorageError::InvalidRow {
+            table: "policy_versions",
+            detail: format!(
+                "indexed policy_id '{col_policy_id}' does not match payload policy_id '{}'",
+                version.policy_id
+            ),
+        });
+    }
+    if version.content_digest.to_string() != col_content_digest {
+        return Err(StorageError::InvalidRow {
+            table: "policy_versions",
+            detail: format!(
+                "indexed content_digest '{col_content_digest}' does not match payload content_digest '{}'",
+                version.content_digest
+            ),
+        });
+    }
     Ok(version)
+}
+
+#[cfg(unix)]
+fn prepare_and_check_db_file_permissions(path: &Path) -> Result<(), StorageError> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::metadata(path)?;
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(StorageError::Validation(format!(
+                    "database file permissions {:04o} are too permissive; require 0600 or stricter",
+                    mode & 0o777
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+#[cfg(not(unix))]
+fn prepare_and_check_db_file_permissions(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_wal_companion_permissions(path: &Path) -> Result<(), StorageError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut companion = OsString::from(path.as_os_str());
+        companion.push(suffix);
+        let companion_path = Path::new(&companion);
+        if companion_path.exists() {
+            fs::set_permissions(companion_path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_wal_companion_permissions(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
 }

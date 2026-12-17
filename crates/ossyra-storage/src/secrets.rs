@@ -1,20 +1,42 @@
 //! Scoped secret reader and writer implementations (Decision D-06).
 //!
 //! Enforces strict per-scope allowlists across `file://`, `env://`, and `systemd-cred://`
-//! secret references, Unix `0600` (or stricter) permissions on `file://` secrets, symlink
-//! containment inside allowed directories, and `ZeroizeOnDrop` / redacted `SecretBytes`.
+//! secret references, Unix `0600` (or stricter) permissions on `file://` secrets, `O_NOFOLLOW`
+//! and symlink containment inside allowed directories, a 1 MiB read cap, atomic `0600`
+//! temp-file writes, and `ZeroizeOnDrop` / redacted `SecretBytes`.
 //! Raw secret bytes are never logged or persisted in SQLite.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use ossyra_domain::{SecretBytes, SecretError, SecretReader, SecretRef, SecretScope, SecretWriter};
 use zeroize::Zeroizing;
+
+/// Hard upper bound (1 MiB) on secret file reads to prevent memory exhaustion.
+pub const MAX_SECRET_BYTES: u64 = 1024 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
 
 /// Per-scope allowlist policy enforced on every secret read and write.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -110,25 +132,23 @@ impl ScopedSecretReader {
         let policy = self.config.policy_for(self.scope)?;
         let path = validate_file_path_syntax(raw_path)?;
 
-        let canonical_target = fs::canonicalize(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SecretError::NotFound(raw_path.to_owned())
-            } else {
-                SecretError::Backend(format!("failed to resolve secret path: {e}"))
-            }
-        })?;
+        let parent = path
+            .parent()
+            .ok_or(SecretError::ScopeDenied { scope: self.scope })?;
+        let file_name = path
+            .file_name()
+            .ok_or(SecretError::ScopeDenied { scope: self.scope })?;
 
-        if !policy.contains_canonical_path(&canonical_target) {
+        // Resolve parent first and enforce scope containment BEFORE probing the target file,
+        // eliminating existence oracles for out-of-scope paths.
+        let canonical_parent =
+            fs::canonicalize(parent).map_err(|_| SecretError::ScopeDenied { scope: self.scope })?;
+        let resolved_target = canonical_parent.join(file_name);
+        if !policy.contains_canonical_path(&resolved_target) {
             return Err(SecretError::ScopeDenied { scope: self.scope });
         }
 
-        let mut file = File::open(&canonical_target).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SecretError::NotFound(raw_path.to_owned())
-            } else {
-                SecretError::Backend(format!("failed to open secret file: {e}"))
-            }
-        })?;
+        let file = open_secret_readonly_nofollow(&resolved_target, self.scope, raw_path)?;
 
         let metadata = file
             .metadata()
@@ -140,11 +160,7 @@ impl ScopedSecretReader {
         }
 
         enforce_strict_unix_permissions(&metadata)?;
-
-        let mut buf = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut buf)
-            .map_err(|e| SecretError::Backend(format!("failed to read secret file: {e}")))?;
-        Ok(SecretBytes::new(std::mem::take(&mut *buf)))
+        read_bounded_secret(file)
     }
 
     fn read_env_secret(&self, var_name: &str) -> Result<SecretBytes, SecretError> {
@@ -184,20 +200,11 @@ impl ScopedSecretReader {
             SecretError::Backend(format!("failed to resolve CREDENTIALS_DIRECTORY: {e}"))
         })?;
         let target = canonical_dir.join(cred_name);
-        let canonical_target = fs::canonicalize(&target).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SecretError::NotFound(cred_name.to_owned())
-            } else {
-                SecretError::Backend(format!("failed to resolve systemd credential: {e}"))
-            }
-        })?;
-
-        if !canonical_target.starts_with(&canonical_dir) {
+        if !target.starts_with(&canonical_dir) {
             return Err(SecretError::ScopeDenied { scope: self.scope });
         }
 
-        let mut file = File::open(&canonical_target)
-            .map_err(|e| SecretError::Backend(format!("failed to open systemd credential: {e}")))?;
+        let file = open_secret_readonly_nofollow(&target, self.scope, cred_name)?;
         let metadata = file
             .metadata()
             .map_err(|e| SecretError::Backend(format!("failed to stat systemd credential: {e}")))?;
@@ -207,10 +214,7 @@ impl ScopedSecretReader {
             ));
         }
 
-        let mut buf = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut buf)
-            .map_err(|e| SecretError::Backend(format!("failed to read systemd credential: {e}")))?;
-        Ok(SecretBytes::new(std::mem::take(&mut *buf)))
+        read_bounded_secret(file)
     }
 }
 
@@ -266,9 +270,8 @@ impl ScopedSecretWriter {
             .file_name()
             .ok_or(SecretError::InvalidRef("file:// path must have a filename"))?;
 
-        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
-            SecretError::Backend(format!("failed to resolve secret parent directory: {e}"))
-        })?;
+        let canonical_parent =
+            fs::canonicalize(parent).map_err(|_| SecretError::ScopeDenied { scope })?;
         let resolved_target = canonical_parent.join(file_name);
 
         if !policy.contains_canonical_path(&resolved_target) {
@@ -294,30 +297,56 @@ impl SecretWriter for ScopedSecretWriter {
         value: &SecretBytes,
     ) -> Result<(), SecretError> {
         let target = self.resolve_writable_file_path(secret_ref, scope)?;
+        let tmp_path = unique_temp_path(&target)?;
 
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             opts.mode(0o600);
         }
 
         let mut file = opts
-            .open(&target)
-            .map_err(|e| SecretError::Backend(format!("failed to open secret for writing: {e}")))?;
+            .open(&tmp_path)
+            .map_err(|e| SecretError::Backend(format!("failed to create temp secret file: {e}")))?;
 
-        #[cfg(unix)]
-        {
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| {
-                    SecretError::Backend(format!("failed to set 0600 secret permissions: {e}"))
-                })?;
+        let write_result = (|| -> Result<(), SecretError> {
+            #[cfg(unix)]
+            {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        SecretError::Backend(format!("failed to set 0600 secret permissions: {e}"))
+                    })?;
+            }
+            file.write_all(value.expose_bytes())
+                .map_err(|e| SecretError::Backend(format!("failed to write secret file: {e}")))?;
+            file.sync_all()
+                .map_err(|e| SecretError::Backend(format!("failed to sync secret file: {e}")))?;
+            Ok(())
+        })();
+
+        drop(file);
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        file.write_all(value.expose_bytes())
-            .map_err(|e| SecretError::Backend(format!("failed to write secret file: {e}")))?;
-        file.sync_all()
-            .map_err(|e| SecretError::Backend(format!("failed to sync secret file: {e}")))?;
+        // Re-verify target is not a symlink immediately before atomic rename.
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SecretError::ScopeDenied { scope });
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SecretError::Backend(format!(
+                "failed to atomically replace secret file: {e}"
+            )));
+        }
+
         Ok(())
     }
 
@@ -331,6 +360,79 @@ impl SecretWriter for ScopedSecretWriter {
             }
         })
     }
+}
+
+fn open_secret_readonly_nofollow(
+    target: &Path,
+    scope: SecretScope,
+    not_found_label: &str,
+) -> Result<File, SecretError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    opts.open(target).map_err(|e| {
+        if is_symlink_loop_error(&e) {
+            SecretError::ScopeDenied { scope }
+        } else if e.kind() == std::io::ErrorKind::NotFound {
+            SecretError::NotFound(not_found_label.to_owned())
+        } else {
+            SecretError::Backend(format!("failed to open secret file: {e}"))
+        }
+    })
+}
+
+fn is_symlink_loop_error(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(40) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    if err.raw_os_error() == Some(62) {
+        return true;
+    }
+    let _ = err;
+    false
+}
+
+fn read_bounded_secret(file: File) -> Result<SecretBytes, SecretError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(MAX_SECRET_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| SecretError::Backend(format!("failed to read secret file: {e}")))?;
+    if buf.len() as u64 > MAX_SECRET_BYTES {
+        return Err(SecretError::Backend(format!(
+            "secret file exceeds maximum allowed size of {MAX_SECRET_BYTES} bytes"
+        )));
+    }
+    Ok(SecretBytes::new(std::mem::take(&mut *buf)))
+}
+
+fn unique_temp_path(target: &Path) -> Result<PathBuf, SecretError> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .ok_or(SecretError::InvalidRef("secret target must have a parent"))?;
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(".{base}.ossyra-tmp.{}.{seq}", std::process::id())))
 }
 
 fn validate_file_path_syntax(raw_path: &str) -> Result<&Path, SecretError> {

@@ -38,4 +38,6 @@ pub use error::{AuditChainTamperError, StorageError};
 pub use migrations::{
     Migration, MigrationReport, compute_migration_checksum, migrations, run_migrations,
 };
-pub use secrets::{ScopePolicy, ScopedSecretReader, ScopedSecretWriter, SecretStoreConfig};
+pub use secrets::{
+    MAX_SECRET_BYTES, ScopePolicy, ScopedSecretReader, ScopedSecretWriter, SecretStoreConfig,
+};

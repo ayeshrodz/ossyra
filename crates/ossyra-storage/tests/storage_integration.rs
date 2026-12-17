@@ -17,8 +17,8 @@ use ossyra_domain::{
     UpstreamTimeouts,
 };
 use ossyra_storage::{
-    NewAuditEntry, ScopePolicy, ScopedSecretReader, ScopedSecretWriter, SecretStoreConfig,
-    SqliteStorage, StorageError, genesis_prev_hash, run_migrations,
+    MAX_SECRET_BYTES, NewAuditEntry, ScopePolicy, ScopedSecretReader, ScopedSecretWriter,
+    SecretStoreConfig, SqliteStorage, StorageError, genesis_prev_hash, run_migrations,
 };
 use rusqlite::Connection;
 
@@ -259,7 +259,7 @@ fn migrations_reject_unknown_newer_schema_version() {
 
 #[test]
 fn repository_crud_roundtrips_all_core_entities() {
-    let storage = SqliteStorage::open_in_memory().expect("open in-memory");
+    let mut storage = SqliteStorage::open_in_memory().expect("open in-memory");
 
     // Application CRUD
     let mut app = sample_application();
@@ -754,4 +754,263 @@ fn secret_writer_rejects_non_file_schemes_and_symlink_overwrite() {
         })
     ));
     assert_eq!(fs::read(&outside_target).unwrap(), b"original");
+}
+
+#[test]
+fn audit_chain_rejects_tampered_record_id_and_invalid_uuid() {
+    let tmp = TempDirGuard::new("audit-id-tamper");
+    let db_path = tmp.path().join("audit-id.db");
+    let mut storage = SqliteStorage::open(&db_path).expect("open db");
+
+    let rec = storage
+        .append_audit_record(&NewAuditEntry {
+            actor: ActorRef::new("operator", "alice"),
+            action: "policy.approve".to_owned(),
+            target_kind: "policy_version".to_owned(),
+            target_id: "pv-1".to_owned(),
+            timestamp: Timestamp::from_epoch_millis(1_700_000_000_100),
+            payload_json: r#"{"ok":true}"#.to_owned(),
+        })
+        .expect("append record");
+    assert!(storage.verify_audit_chain().is_ok());
+
+    let attacker = Connection::open(&db_path).expect("attacker raw conn");
+    let forged_id = AuditRecordId::new();
+    attacker
+        .execute(
+            "UPDATE audit_records SET id = ?1 WHERE seq = 1",
+            [forged_id.to_string()],
+        )
+        .expect("tamper id to forged uuid");
+    assert!(
+        matches!(
+            storage.verify_audit_chain(),
+            Err(StorageError::AuditChainTamper(ref t)) if t.seq == 1
+        ),
+        "tampering audit_records.id to another valid UUID must fail verify_audit_chain"
+    );
+
+    attacker
+        .execute(
+            "UPDATE audit_records SET id = ?1 WHERE seq = 1",
+            ["not-a-valid-uuid"],
+        )
+        .expect("tamper id to invalid uuid");
+    assert!(
+        matches!(
+            storage.verify_audit_chain(),
+            Err(StorageError::AuditChainTamper(ref t)) if t.seq == 1
+        ),
+        "tampering audit_records.id to invalid UUID must fail verify_audit_chain"
+    );
+
+    // Restore original id -> chain verifies again
+    attacker
+        .execute(
+            "UPDATE audit_records SET id = ?1 WHERE seq = 1",
+            [rec.id.to_string()],
+        )
+        .expect("restore original id");
+    assert!(storage.verify_audit_chain().is_ok());
+}
+
+#[test]
+fn file_db_creates_0600_and_rejects_0644_existing_db() {
+    let tmp = TempDirGuard::new("db-perms");
+    let db_path = tmp.path().join("secure.db");
+
+    {
+        let _storage = SqliteStorage::open(&db_path).expect("create file db");
+        let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "newly created SQLite DB must be 0600");
+
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = db_path.as_os_str().to_os_string();
+            companion.push(suffix);
+            let companion_path = PathBuf::from(companion);
+            if companion_path.exists() {
+                let mode = fs::metadata(&companion_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o600,
+                    "SQLite companion '{suffix}' must be tightened to 0600"
+                );
+            }
+        }
+    }
+
+    // Relax DB file permissions to 0644 -> reopen must fail closed
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = SqliteStorage::open(&db_path)
+        .err()
+        .expect("reopen of 0644 DB must fail closed");
+    assert!(
+        matches!(err, StorageError::Validation(_)),
+        "expected StorageError::Validation on 0644 DB, got {err:?}"
+    );
+}
+
+#[test]
+fn secrets_reader_uses_nofollow_hides_out_of_scope_existence_and_caps_at_1mib() {
+    let tmp = TempDirGuard::new("secrets-hardening");
+    let allowed_dir = tmp.path().join("allowed");
+    fs::create_dir_all(&allowed_dir).unwrap();
+
+    // Symlink INSIDE allowed dir pointing to another valid 0600 file INSIDE allowed dir -> O_NOFOLLOW rejects
+    let real_secret = allowed_dir.join("real.key");
+    fs::write(&real_secret, b"real-key").unwrap();
+    fs::set_permissions(&real_secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let internal_link = allowed_dir.join("alias.key");
+    symlink(&real_secret, &internal_link).unwrap();
+
+    // Oversized secret (1 MiB + 1 byte) -> fails closed
+    let oversized = allowed_dir.join("huge.key");
+    fs::write(&oversized, vec![b'A'; (MAX_SECRET_BYTES as usize) + 1]).unwrap();
+    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut scopes = HashMap::new();
+    scopes.insert(
+        SecretScope::TlsKey,
+        ScopePolicy {
+            allowed_dirs: vec![allowed_dir.clone()],
+            ..ScopePolicy::default()
+        },
+    );
+    let config = SecretStoreConfig {
+        scopes,
+        credentials_directory: None,
+    };
+    let reader = ScopedSecretReader::new(SecretScope::TlsKey, config.clone());
+
+    let alias_ref = SecretRef::parse(&format!("file://{}", internal_link.display())).unwrap();
+    assert!(
+        matches!(
+            reader.read_secret(&alias_ref),
+            Err(SecretError::ScopeDenied {
+                scope: SecretScope::TlsKey
+            })
+        ),
+        "O_NOFOLLOW must reject symlinks even within allowed_dir"
+    );
+
+    // Nonexistent out-of-scope path must return ScopeDenied (no existence oracle!)
+    let nonexistent_outside = tmp.path().join("nonexistent-dir").join("missing.key");
+    let outside_ref =
+        SecretRef::parse(&format!("file://{}", nonexistent_outside.display())).unwrap();
+    assert!(
+        matches!(
+            reader.read_secret(&outside_ref),
+            Err(SecretError::ScopeDenied {
+                scope: SecretScope::TlsKey
+            })
+        ),
+        "out-of-scope nonexistent path must return ScopeDenied, not NotFound"
+    );
+
+    // Oversized secret (> 1 MiB) must fail closed
+    let huge_ref = SecretRef::parse(&format!("file://{}", oversized.display())).unwrap();
+    assert!(
+        matches!(reader.read_secret(&huge_ref), Err(SecretError::Backend(_))),
+        "secret larger than 1 MiB must fail closed"
+    );
+
+    // Atomic writer replaces existing file cleanly and leaves zero leftover temp files
+    let writer = ScopedSecretWriter::new(config);
+    let real_ref = SecretRef::parse(&format!("file://{}", real_secret.display())).unwrap();
+    writer
+        .write_secret(
+            &real_ref,
+            SecretScope::TlsKey,
+            &SecretBytes::new(b"atomically-rotated".to_vec()),
+        )
+        .expect("atomic overwrite");
+    assert_eq!(
+        reader.read_secret(&real_ref).unwrap().expose_bytes(),
+        b"atomically-rotated"
+    );
+    let leftover_tmps: Vec<_> = fs::read_dir(&allowed_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".ossyra-tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "atomic write must leave zero temp files behind"
+    );
+}
+
+#[test]
+fn policy_version_rejects_approval_overwrite_and_indexed_column_mismatch() {
+    let tmp = TempDirGuard::new("pv-integrity");
+    let db_path = tmp.path().join("pv.db");
+    let mut storage = SqliteStorage::open(&db_path).expect("open db");
+
+    let app = sample_application();
+    storage.upsert_application(&app).unwrap();
+    let policy = sample_policy(app.id);
+    storage.upsert_security_policy(&policy).unwrap();
+    let pv = sample_policy_version(policy.id);
+    storage.insert_policy_version(&pv).unwrap();
+
+    let approval_1 = ApprovalRecord {
+        approved_by: ActorRef::new("operator", "alice"),
+        approval_audit_id: AuditRecordId::new(),
+        approved_at: Timestamp::from_epoch_millis(1_700_000_005_000),
+        rationale: "First approval".to_owned(),
+    };
+    assert!(
+        storage
+            .update_policy_version_lifecycle(
+                pv.id,
+                PolicyLifecycleState::Active,
+                Some(approval_1.clone())
+            )
+            .unwrap()
+    );
+
+    // Attempting to overwrite an already-attached ApprovalRecord must fail closed
+    let approval_2 = ApprovalRecord {
+        approved_by: ActorRef::new("operator", "mallory"),
+        approval_audit_id: AuditRecordId::new(),
+        approved_at: Timestamp::from_epoch_millis(1_700_000_006_000),
+        rationale: "Forged second approval".to_owned(),
+    };
+    let err = storage
+        .update_policy_version_lifecycle(pv.id, PolicyLifecycleState::Active, Some(approval_2))
+        .expect_err("overwriting an existing approval record must be rejected");
+    assert!(matches!(err, StorageError::Validation(_)));
+
+    // State transition with approval=None still works and preserves approval_1
+    assert!(
+        storage
+            .update_policy_version_lifecycle(pv.id, PolicyLifecycleState::Paused, None)
+            .unwrap()
+    );
+    let loaded = storage.get_policy_version(pv.id).unwrap().unwrap();
+    assert_eq!(loaded.lifecycle_state, PolicyLifecycleState::Paused);
+    assert_eq!(loaded.approval, Some(approval_1));
+
+    // Tampering indexed content_digest column -> get/list must fail closed with InvalidRow
+    let raw = Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE policy_versions SET content_digest = ?1 WHERE id = ?2",
+        [
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            &pv.id.to_string(),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        storage.get_policy_version(pv.id),
+        Err(StorageError::InvalidRow {
+            table: "policy_versions",
+            ..
+        })
+    ));
+    assert!(matches!(
+        storage.list_policy_versions_for_policy(policy.id),
+        Err(StorageError::InvalidRow {
+            table: "policy_versions",
+            ..
+        })
+    ));
 }

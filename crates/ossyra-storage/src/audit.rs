@@ -78,12 +78,17 @@ pub const fn genesis_prev_hash() -> Sha256Digest {
     Sha256Digest::from_bytes([0u8; 32])
 }
 
-/// Computes the deterministic SHA-256 record hash for an audit entry:
-/// `SHA-256("ossyra-audit-v1:" || seq || prev_hash || timestamp || actor || action || target || payload_json)`.
+/// Computes the deterministic SHA-256 record hash for an audit entry.
+///
+/// Fixed-width fields (`seq`, `id`, `prev_hash`, `timestamp`) are encoded in canonical
+/// big-endian / raw byte form, and every variable-length field (`actor.kind`, `actor.id`,
+/// `action`, `target_kind`, `target_id`, `payload_json`) is length-prefixed with an
+/// unsigned 64-bit big-endian byte length so no delimiter collision is possible.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn compute_audit_record_hash(
     seq: u64,
+    id: AuditRecordId,
     prev_hash: &Sha256Digest,
     timestamp: Timestamp,
     actor: &ActorRef,
@@ -94,24 +99,22 @@ pub fn compute_audit_record_hash(
 ) -> Sha256Digest {
     let mut hasher = Sha256::new();
     hasher.update(AUDIT_HASH_DOMAIN.as_bytes());
-    hasher.update(seq.to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(prev_hash.to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(timestamp.as_epoch_nanos().to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(actor.kind.as_bytes());
-    hasher.update(b":");
-    hasher.update(actor.id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(action.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(target_kind.as_bytes());
-    hasher.update(b":");
-    hasher.update(target_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(payload_json.as_bytes());
+    hasher.update(seq.to_be_bytes());
+    hasher.update(id.as_uuid().as_bytes());
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(timestamp.as_epoch_nanos().to_be_bytes());
+    hash_len_prefixed(&mut hasher, actor.kind.as_bytes());
+    hash_len_prefixed(&mut hasher, actor.id.as_bytes());
+    hash_len_prefixed(&mut hasher, action.as_bytes());
+    hash_len_prefixed(&mut hasher, target_kind.as_bytes());
+    hash_len_prefixed(&mut hasher, target_id.as_bytes());
+    hash_len_prefixed(&mut hasher, payload_json.as_bytes());
     Sha256Digest::from_bytes(hasher.finalize().into())
+}
+
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 /// Appends a new audit record to `audit_records`, linking its SHA-256 hash to the previous row.
@@ -149,8 +152,10 @@ pub fn append_audit_record(
         }
     };
 
+    let id = AuditRecordId::new();
     let record_hash = compute_audit_record_hash(
         next_seq,
+        id,
         &prev_hash,
         entry.timestamp,
         &entry.actor,
@@ -159,7 +164,6 @@ pub fn append_audit_record(
         &entry.target_id,
         &entry.payload_json,
     );
-    let id = AuditRecordId::new();
     let seq_i64 = i64::try_from(next_seq).map_err(|_| {
         StorageError::Validation("audit sequence number exceeded SQLite i64 range".to_owned())
     })?;
@@ -261,6 +265,14 @@ pub fn verify_audit_chain(conn: &Connection) -> Result<AuditChainStatus, Storage
             .into());
         }
 
+        let id_str: String = row.get(1)?;
+        let id = id_str
+            .parse::<AuditRecordId>()
+            .map_err(|_| AuditChainTamperError {
+                seq: actual_seq,
+                expected: "valid AuditRecordId UUID".to_owned(),
+                actual: id_str.clone(),
+            })?;
         let prev_hash_str: String = row.get(2)?;
         let record_hash_str: String = row.get(3)?;
         let timestamp_nanos: i64 = row.get(4)?;
@@ -290,6 +302,7 @@ pub fn verify_audit_chain(conn: &Connection) -> Result<AuditChainStatus, Storage
 
         let recomputed = compute_audit_record_hash(
             actual_seq,
+            id,
             &stored_prev,
             Timestamp::from_epoch_nanos(timestamp_nanos),
             &ActorRef::new(actor_kind, actor_id),
@@ -381,12 +394,50 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000"
         );
 
+        let id = AuditRecordId::new();
         let actor = ActorRef::new("operator", "alice");
         let ts = Timestamp::from_epoch_millis(1_700_000_000_000);
-        let h1 = compute_audit_record_hash(1, &genesis, ts, &actor, "act", "app", "1", "{}");
-        let h2 = compute_audit_record_hash(1, &genesis, ts, &actor, "act", "app", "1", "{}");
-        let h3 = compute_audit_record_hash(2, &genesis, ts, &actor, "act", "app", "1", "{}");
+        let h1 = compute_audit_record_hash(1, id, &genesis, ts, &actor, "act", "app", "1", "{}");
+        let h2 = compute_audit_record_hash(1, id, &genesis, ts, &actor, "act", "app", "1", "{}");
+        let h3 = compute_audit_record_hash(2, id, &genesis, ts, &actor, "act", "app", "1", "{}");
+        let h_other_id = compute_audit_record_hash(
+            1,
+            AuditRecordId::new(),
+            &genesis,
+            ts,
+            &actor,
+            "act",
+            "app",
+            "1",
+            "{}",
+        );
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+        assert_ne!(h1, h_other_id);
+
+        // Length-prefix framing prevents colon/delimiter collision across variable fields.
+        let h_split_a = compute_audit_record_hash(
+            1,
+            id,
+            &genesis,
+            ts,
+            &ActorRef::new("a:b", "c"),
+            "act",
+            "app",
+            "1",
+            "{}",
+        );
+        let h_split_b = compute_audit_record_hash(
+            1,
+            id,
+            &genesis,
+            ts,
+            &ActorRef::new("a", "b:c"),
+            "act",
+            "app",
+            "1",
+            "{}",
+        );
+        assert_ne!(h_split_a, h_split_b);
     }
 }

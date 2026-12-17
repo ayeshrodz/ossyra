@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ossyra_domain::Sha256Digest;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::StorageError;
 
@@ -127,9 +127,11 @@ pub fn compute_migration_checksum(sql: &str) -> Sha256Digest {
 }
 
 /// Verifies checksums of previously applied migrations (failing closed on mismatch
-/// or unknown newer versions) and applies any pending migrations transactionally.
+/// or unknown newer versions) and applies any pending migrations transactionally
+/// inside a single `IMMEDIATE` transaction.
 pub fn run_migrations(conn: &mut Connection) -> Result<MigrationReport, StorageError> {
-    conn.execute_batch(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY NOT NULL,
             name TEXT NOT NULL,
@@ -141,7 +143,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<MigrationReport, StorageE
     let mut applied = BTreeMap::<u32, String>::new();
     {
         let mut stmt =
-            conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")?;
+            tx.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")?;
         let rows = stmt.query_map([], |row| {
             let version: u32 = row.get(0)?;
             let checksum: String = row.get(1)?;
@@ -183,15 +185,15 @@ pub fn run_migrations(conn: &mut Connection) -> Result<MigrationReport, StorageE
         let checksum = compute_migration_checksum(migration.sql).to_string();
         let applied_at = current_unix_nanos();
 
-        let tx = conn.transaction()?;
         tx.execute_batch(migration.sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
             params![migration.version, migration.name, checksum, applied_at],
         )?;
-        tx.commit()?;
         newly_applied.push(migration.version);
     }
+
+    tx.commit()?;
 
     Ok(MigrationReport {
         applied_versions: newly_applied,
