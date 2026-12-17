@@ -31,9 +31,10 @@ pub mod secrets;
 
 pub use audit::{
     AUDIT_HASH_DOMAIN, AuditChainStatus, NewAuditEntry, StoredAuditRecord, append_audit_record,
-    compute_audit_record_hash, genesis_prev_hash, list_audit_records, verify_audit_chain,
+    compute_audit_record_hash, genesis_prev_hash, get_audit_record_by_id, list_audit_records,
+    verify_audit_chain,
 };
-pub use db::SqliteStorage;
+pub use db::{SqliteStorage, StoredSecurityEvent};
 pub use error::{AuditChainTamperError, StorageError};
 pub use migrations::{
     Migration, MigrationReport, compute_migration_checksum, migrations, run_migrations,

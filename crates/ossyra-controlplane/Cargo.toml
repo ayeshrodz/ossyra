@@ -1,0 +1,24 @@
+[package]
+name = "ossyra-controlplane"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ossyra-domain = { version = "0.0.0", path = "../ossyra-domain" }
+ossyra-policy = { version = "0.0.0", path = "../ossyra-policy" }
+ossyra-storage = { version = "0.0.0", path = "../ossyra-storage" }
+ossyra-telemetry = { version = "0.0.0", path = "../ossyra-telemetry" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+toml.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }

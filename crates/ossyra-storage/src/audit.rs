@@ -203,6 +203,24 @@ pub fn append_audit_record(
     })
 }
 
+/// Looks up a single persisted audit record by its unique [`AuditRecordId`].
+pub fn get_audit_record_by_id(
+    conn: &Connection,
+    id: AuditRecordId,
+) -> Result<Option<StoredAuditRecord>, StorageError> {
+    let record = conn
+        .query_row(
+            "SELECT seq, id, prev_hash, record_hash, timestamp,
+                    actor_kind, actor_id, action, target_kind, target_id, payload_json
+             FROM audit_records
+             WHERE id = ?1",
+            params![id.to_string()],
+            parse_audit_row,
+        )
+        .optional()?;
+    Ok(record)
+}
+
 /// Lists persisted audit records in ascending `seq` order.
 pub fn list_audit_records(
     conn: &Connection,
