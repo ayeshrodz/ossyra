@@ -508,6 +508,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ossyra-dataplane"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "ossyra-domain",
+ "ossyra-policy",
+ "ossyra-telemetry",
+ "ossyra-test-harness",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
 name = "ossyra-domain"
 version = "0.0.0"
 dependencies = [

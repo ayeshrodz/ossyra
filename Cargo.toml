@@ -6,6 +6,7 @@ members = [
     "crates/ossyra-policy",
     "crates/ossyra-storage",
     "crates/ossyra-telemetry",
+    "crates/ossyra-dataplane",
     "crates/ossyra-test-harness",
     "crates/ossyra-net-spike",
 ]

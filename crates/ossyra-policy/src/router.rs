@@ -465,6 +465,12 @@ impl CompiledTrustedProxyMap {
         Ok(Self { by_listener })
     }
 
+    /// Returns the configured [`ForwardedHeaderPolicy`] for `listener_id`, if registered.
+    #[must_use]
+    pub fn policy_for(&self, listener_id: ListenerId) -> Option<ForwardedHeaderPolicy> {
+        self.by_listener.get(&listener_id).map(|e| e.policy)
+    }
+
     /// Resolves the effective client IP for `listener_id` given the peer IP and raw forwarded headers.
     #[must_use]
     pub fn extract_client_ip(
