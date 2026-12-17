@@ -16,10 +16,14 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use ossyra_domain::{
-    AdvisoryAction, HttpMethod, ListenerId, ListenerLimits, ListenerTimeouts, NormalizedPath,
-    Provenance, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
+    AdvisoryAction, ApplicationId, ForwardedHeaderStrategy, HttpMethod, ListenerId, ListenerLimits,
+    ListenerTimeouts, NormalizedPath, Provenance, RouteId, SecurityEventCategory, SecurityEventId,
+    Severity, SsrfPolicy, Timestamp,
 };
-use ossyra_policy::{EvaluationDecision, EvaluationRequest, SnapshotReader, evaluate};
+use ossyra_policy::{
+    AppliedAdvisory, AppliedRateLimit, EvaluationDecision, EvaluationRequest, SnapshotReader,
+    evaluate,
+};
 use ossyra_telemetry::{
     DataPlaneHealthView, PolicyDecisionAction, RedactionRules, SecurityEvent, TelemetryEmitter,
     TelemetryMetrics, TrafficEvent, UpstreamErrorReason,
@@ -346,12 +350,14 @@ async fn serve_strict_h1<IO>(
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
     let rejected: Arc<Mutex<Option<StatusCode>>> = Arc::new(Mutex::new(None));
     let head_timeout = Duration::from_millis(state.timeouts.header_read_ms);
+    let keepalive_idle_timeout = Duration::from_millis(state.timeouts.keepalive_idle_ms);
 
     let strict_io = StrictH1Io::new(
         read_half,
         Arc::clone(&writer),
         state.limits,
         head_timeout,
+        keepalive_idle_timeout,
         Arc::clone(&rejected),
     );
     let io = TokioIo::new(strict_io);
@@ -443,14 +449,28 @@ async fn handle_request(
         }
     };
 
-    // Extract client IP via per-listener CompiledTrustedProxyMap BEFORE stripping headers.
-    let raw_fwd_values: Vec<String> = req
-        .headers()
-        .get_all("x-forwarded-for")
-        .iter()
-        .chain(req.headers().get_all("forwarded").iter())
-        .filter_map(|v| v.to_str().ok().map(str::to_owned))
-        .collect();
+    // Extract client IP via per-listener CompiledTrustedProxyMap using ONLY the configured
+    // header strategy (never concatenating X-Forwarded-For and Forwarded, and mapping non-UTF8
+    // values to "" so malformed hops fail closed rather than being silently skipped).
+    let raw_fwd_values: Vec<String> = match snapshot
+        .trusted_proxies
+        .policy_for(state.listener_id)
+        .map(|p| p.header_strategy)
+    {
+        Some(ForwardedHeaderStrategy::XForwardedFor) => req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(|v| v.to_str().unwrap_or("").to_owned())
+            .collect(),
+        Some(ForwardedHeaderStrategy::Rfc7239Forwarded) => req
+            .headers()
+            .get_all("forwarded")
+            .iter()
+            .map(|v| v.to_str().unwrap_or("").to_owned())
+            .collect(),
+        None => Vec::new(),
+    };
     let raw_fwd_refs: Vec<&str> = raw_fwd_values.iter().map(String::as_str).collect();
     let ip_resolution = snapshot.trusted_proxies.extract_client_ip(
         state.listener_id,
@@ -533,9 +553,7 @@ async fn handle_request(
     // Stages 2-6: Deterministic ossyra-policy evaluation.
     let decision = evaluate(&snapshot, &eval_req);
 
-    let redacted_path = state
-        .redaction_rules
-        .redact_path_and_query(&raw_path_and_query);
+    let redacted_path = RedactionRules::strip_query_string(&raw_path_and_query).to_owned();
     let redacted_headers = state
         .redaction_rules
         .redact_headers(header_refs.iter().copied());
@@ -550,8 +568,18 @@ async fn handle_request(
             reason_code,
             policy_id,
             version_id,
+            advisories,
             ..
         } => {
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                None,
+                None,
+                &redacted_path,
+                snapshot_gen,
+            );
             state
                 .metrics
                 .record_policy_decision(PolicyDecisionAction::Deny);
@@ -578,8 +606,18 @@ async fn handle_request(
             reason_code,
             policy_id,
             version_id,
+            advisories,
             ..
         } => {
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                None,
+                None,
+                &redacted_path,
+                snapshot_gen,
+            );
             state
                 .metrics
                 .record_policy_decision(PolicyDecisionAction::TemporaryRestriction);
@@ -601,24 +639,96 @@ async fn handle_request(
             });
             reject_response(StatusCode::FORBIDDEN, downstream_version)
         }
-        EvaluationDecision::NotFound { .. } => {
-            reject_response(StatusCode::NOT_FOUND, downstream_version)
+        EvaluationDecision::NotFound {
+            rate_limits,
+            advisories,
+        } => {
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                None,
+                None,
+                &redacted_path,
+                snapshot_gen,
+            );
+            let rl_ctx = RateLimitRequestContext {
+                application_id: None,
+                route_id: None,
+                client_ip: ip_resolution.client_ip,
+                trusted_identity: None,
+                trusted_tenant: None,
+                headers: &header_refs,
+            };
+            if let Some(retry_after) = enforce_rate_limits(
+                &state,
+                &rate_limits,
+                &rl_ctx,
+                started,
+                now_ts,
+                &redacted_path,
+                snapshot_gen,
+            ) {
+                rate_limited_response(retry_after, downstream_version)
+            } else {
+                reject_response(StatusCode::NOT_FOUND, downstream_version)
+            }
         }
         EvaluationDecision::MethodNotAllowed {
-            allowed_methods, ..
+            allowed_methods,
+            rate_limits,
+            advisories,
         } => {
-            let mut resp = reject_response(StatusCode::METHOD_NOT_ALLOWED, downstream_version);
-            let allow_str = allowed_methods
-                .iter()
-                .map(HttpMethod::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if let Ok(val) = HeaderValue::from_str(&allow_str) {
-                resp.headers_mut().insert(header::ALLOW, val);
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                None,
+                None,
+                &redacted_path,
+                snapshot_gen,
+            );
+            let rl_ctx = RateLimitRequestContext {
+                application_id: None,
+                route_id: None,
+                client_ip: ip_resolution.client_ip,
+                trusted_identity: None,
+                trusted_tenant: None,
+                headers: &header_refs,
+            };
+            if let Some(retry_after) = enforce_rate_limits(
+                &state,
+                &rate_limits,
+                &rl_ctx,
+                started,
+                now_ts,
+                &redacted_path,
+                snapshot_gen,
+            ) {
+                rate_limited_response(retry_after, downstream_version)
+            } else {
+                let mut resp = reject_response(StatusCode::METHOD_NOT_ALLOWED, downstream_version);
+                let allow_str = allowed_methods
+                    .iter()
+                    .map(HttpMethod::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if let Ok(val) = HeaderValue::from_str(&allow_str) {
+                    resp.headers_mut().insert(header::ALLOW, val);
+                }
+                resp
             }
-            resp
         }
-        EvaluationDecision::InvalidRewrittenPath { .. } => {
+        EvaluationDecision::InvalidRewrittenPath { advisories, .. } => {
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                None,
+                None,
+                &redacted_path,
+                snapshot_gen,
+            );
             reject_response(StatusCode::BAD_REQUEST, downstream_version)
         }
         EvaluationDecision::Forward {
@@ -633,32 +743,16 @@ async fn handle_request(
             matched_route_id = Some(route_id);
             matched_upstream_id = Some(upstream_id);
 
-            // Emit orthogonal advisory events non-blockingly.
-            for adv in advisories {
-                state
-                    .metrics
-                    .record_policy_decision(PolicyDecisionAction::Advisory);
-                if let AdvisoryAction::EmitSecurityEvent { category, severity } = adv.action {
-                    let _ = state.telemetry.try_emit_security(SecurityEvent {
-                        id: SecurityEventId::new(),
-                        timestamp: now_ts,
-                        category,
-                        severity,
-                        provenance: Provenance::Observed,
-                        listener_id: Some(state.listener_id),
-                        application_id: Some(application_id),
-                        route_id: Some(route_id),
-                        policy_id: Some(adv.policy_id),
-                        policy_version_id: Some(adv.version_id),
-                        action: "advisory".to_owned(),
-                        reason: "policy_advisory".to_owned(),
-                        path: Some(redacted_path.clone()),
-                        snapshot_generation: snapshot_gen,
-                    });
-                }
-            }
+            emit_advisories(
+                &state,
+                advisories,
+                now_ts,
+                Some(application_id),
+                Some(route_id),
+                &redacted_path,
+                snapshot_gen,
+            );
 
-            // Enforce ALL collected non-bypassable D-05 rate limits.
             let rl_ctx = RateLimitRequestContext {
                 application_id: Some(application_id),
                 route_id: Some(route_id),
@@ -667,64 +761,16 @@ async fn handle_request(
                 trusted_tenant: None,
                 headers: &header_refs,
             };
-            let mut rl_rejected: Option<u64> = None;
-            for rule in &rate_limits {
-                match state.rate_limiter.check(rule, &rl_ctx, started) {
-                    RateLimitDecision::Allow => {}
-                    RateLimitDecision::AllowWithOverflowAlert => {
-                        let _ = state.telemetry.try_emit_security(SecurityEvent {
-                            id: SecurityEventId::new(),
-                            timestamp: now_ts,
-                            category: SecurityEventCategory::RateLimit,
-                            severity: Severity::Medium,
-                            provenance: Provenance::Observed,
-                            listener_id: Some(state.listener_id),
-                            application_id: Some(application_id),
-                            route_id: Some(route_id),
-                            policy_id: Some(rule.policy_id),
-                            policy_version_id: Some(rule.version_id),
-                            action: "rate_limit_overflow_fail_open".to_owned(),
-                            reason: "max_tracked_keys_exceeded".to_owned(),
-                            path: Some(redacted_path.clone()),
-                            snapshot_generation: snapshot_gen,
-                        });
-                    }
-                    RateLimitDecision::Reject {
-                        scope,
-                        retry_after_secs,
-                    } => {
-                        state.metrics.record_rate_limit_rejection(scope);
-                        state
-                            .metrics
-                            .record_policy_decision(PolicyDecisionAction::RateLimit);
-                        let _ = state.telemetry.try_emit_security(SecurityEvent {
-                            id: SecurityEventId::new(),
-                            timestamp: now_ts,
-                            category: SecurityEventCategory::RateLimit,
-                            severity: Severity::Low,
-                            provenance: Provenance::Declared,
-                            listener_id: Some(state.listener_id),
-                            application_id: Some(application_id),
-                            route_id: Some(route_id),
-                            policy_id: Some(rule.policy_id),
-                            policy_version_id: Some(rule.version_id),
-                            action: "rate_limit".to_owned(),
-                            reason: format!("rate_limit_exceeded:{}", scope.as_label()),
-                            path: Some(redacted_path.clone()),
-                            snapshot_generation: snapshot_gen,
-                        });
-                        rl_rejected = Some(retry_after_secs);
-                        break;
-                    }
-                }
-            }
-
-            if let Some(retry_after) = rl_rejected {
-                let mut resp = reject_response(StatusCode::TOO_MANY_REQUESTS, downstream_version);
-                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, val);
-                }
-                resp
+            if let Some(retry_after) = enforce_rate_limits(
+                &state,
+                &rate_limits,
+                &rl_ctx,
+                started,
+                now_ts,
+                &redacted_path,
+                snapshot_gen,
+            ) {
+                rate_limited_response(retry_after, downstream_version)
             } else {
                 state
                     .metrics
@@ -825,9 +871,10 @@ async fn forward_to_upstream(
         Some(q) => format!("{}?{q}", rewritten_path.as_str()),
         None => rewritten_path.as_str().to_owned(),
     };
-    if let Ok(uri) = new_pq.parse::<Uri>() {
-        *req.uri_mut() = uri;
-    }
+    let Ok(uri) = new_pq.parse::<Uri>() else {
+        return reject_response(StatusCode::BAD_REQUEST, downstream_version);
+    };
+    *req.uri_mut() = uri;
 
     let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
     let boxed_req = req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
@@ -881,6 +928,109 @@ async fn forward_to_upstream(
             }
         }
     }
+}
+
+fn emit_advisories(
+    state: &SharedState,
+    advisories: Vec<AppliedAdvisory>,
+    now_ts: Timestamp,
+    application_id: Option<ApplicationId>,
+    route_id: Option<RouteId>,
+    redacted_path: &str,
+    snapshot_gen: u64,
+) {
+    for adv in advisories {
+        state
+            .metrics
+            .record_policy_decision(PolicyDecisionAction::Advisory);
+        if let AdvisoryAction::EmitSecurityEvent { category, severity } = adv.action {
+            let _ = state.telemetry.try_emit_security(SecurityEvent {
+                id: SecurityEventId::new(),
+                timestamp: now_ts,
+                category,
+                severity,
+                provenance: Provenance::Observed,
+                listener_id: Some(state.listener_id),
+                application_id,
+                route_id,
+                policy_id: Some(adv.policy_id),
+                policy_version_id: Some(adv.version_id),
+                action: "advisory".to_owned(),
+                reason: "policy_advisory".to_owned(),
+                path: Some(redacted_path.to_owned()),
+                snapshot_generation: snapshot_gen,
+            });
+        }
+    }
+}
+
+fn enforce_rate_limits(
+    state: &SharedState,
+    rate_limits: &[AppliedRateLimit],
+    rl_ctx: &RateLimitRequestContext<'_>,
+    now: Instant,
+    now_ts: Timestamp,
+    redacted_path: &str,
+    snapshot_gen: u64,
+) -> Option<u64> {
+    for rule in rate_limits {
+        match state.rate_limiter.check(rule, rl_ctx, now) {
+            RateLimitDecision::Allow => {}
+            RateLimitDecision::AllowWithOverflowAlert => {
+                let _ = state.telemetry.try_emit_security(SecurityEvent {
+                    id: SecurityEventId::new(),
+                    timestamp: now_ts,
+                    category: SecurityEventCategory::RateLimit,
+                    severity: Severity::Medium,
+                    provenance: Provenance::Observed,
+                    listener_id: Some(state.listener_id),
+                    application_id: rl_ctx.application_id,
+                    route_id: rl_ctx.route_id,
+                    policy_id: Some(rule.policy_id),
+                    policy_version_id: Some(rule.version_id),
+                    action: "rate_limit_overflow_fail_open".to_owned(),
+                    reason: "max_tracked_keys_exceeded".to_owned(),
+                    path: Some(redacted_path.to_owned()),
+                    snapshot_generation: snapshot_gen,
+                });
+            }
+            RateLimitDecision::Reject {
+                scope,
+                retry_after_secs,
+            } => {
+                state.metrics.record_rate_limit_rejection(scope);
+                state
+                    .metrics
+                    .record_policy_decision(PolicyDecisionAction::RateLimit);
+                let _ = state.telemetry.try_emit_security(SecurityEvent {
+                    id: SecurityEventId::new(),
+                    timestamp: now_ts,
+                    category: SecurityEventCategory::RateLimit,
+                    severity: Severity::Low,
+                    provenance: Provenance::Declared,
+                    listener_id: Some(state.listener_id),
+                    application_id: rl_ctx.application_id,
+                    route_id: rl_ctx.route_id,
+                    policy_id: Some(rule.policy_id),
+                    policy_version_id: Some(rule.version_id),
+                    action: "rate_limit".to_owned(),
+                    reason: format!("rate_limit_exceeded:{}", scope.as_label()),
+                    path: Some(redacted_path.to_owned()),
+                    snapshot_generation: snapshot_gen,
+                });
+                return Some(retry_after_secs);
+            }
+        }
+    }
+    None
+}
+
+fn rate_limited_response(retry_after: u64, version: Version) -> Response<BoxBody> {
+    let mut resp = reject_response(StatusCode::TOO_MANY_REQUESTS, version);
+    if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 fn reject_response(status: StatusCode, version: Version) -> Response<BoxBody> {

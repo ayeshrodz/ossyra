@@ -696,26 +696,55 @@ impl UpstreamTransportPool {
     }
 }
 
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
 fn compute_target_config_digest(upstream: &Upstream, target: &UpstreamTarget) -> Sha256Digest {
     let mut hasher = Sha256::new();
-    hasher.update(b"ossyra.upstream_pool.v1\0");
+    hasher.update(b"ossyra.upstream_pool.v2\0");
     match &target.host {
         UpstreamHost::LiteralIp(ip) => {
-            hasher.update(b"ip:");
-            hasher.update(ip.to_string().as_bytes());
+            hasher.update([0u8]);
+            update_len_prefixed(&mut hasher, ip.to_string().as_bytes());
         }
         UpstreamHost::Hostname(h) => {
-            hasher.update(b"host:");
-            hasher.update(h.as_bytes());
+            hasher.update([1u8]);
+            update_len_prefixed(&mut hasher, h.as_bytes());
         }
     }
     hasher.update(target.port.to_be_bytes());
     hasher.update([match target.scheme {
-        UpstreamScheme::Http => 0,
-        UpstreamScheme::Https => 1,
+        UpstreamScheme::Http => 0u8,
+        UpstreamScheme::Https => 1u8,
     }]);
-    if let Some(sni) = &target.tls_server_name {
-        hasher.update(sni.as_bytes());
+    match &target.tls_server_name {
+        Some(sni) => {
+            hasher.update([1u8]);
+            update_len_prefixed(&mut hasher, sni.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match &upstream.origin {
+        ConfigOrigin::StaticFile { source_path } => {
+            hasher.update([0u8]);
+            update_len_prefixed(&mut hasher, source_path.as_bytes());
+        }
+        ConfigOrigin::DynamicApi => hasher.update([1u8]),
+    }
+    match &upstream.tls_client_config {
+        Some(tls) => {
+            hasher.update([1u8, u8::from(tls.verify_server_cert)]);
+            match &tls.ca_bundle_ref {
+                Some(ca) => {
+                    hasher.update([1u8]);
+                    update_len_prefixed(&mut hasher, ca.as_str().as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+        None => hasher.update([0u8]),
     }
     hasher.update([u8::from(upstream.allow_private_dns_targets)]);
     hasher.update(upstream.timeouts.connect_ms.to_be_bytes());

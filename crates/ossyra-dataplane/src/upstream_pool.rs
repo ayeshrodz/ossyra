@@ -62,23 +62,30 @@ impl TargetHealth {
 
 #[derive(Debug)]
 struct UpstreamState {
+    target_specs: Vec<UpstreamTarget>,
     targets: Vec<TargetHealth>,
     rr_cursor: usize,
     in_flight: Arc<AtomicUsize>,
 }
 
 impl UpstreamState {
-    fn new(target_count: usize) -> Self {
+    fn new(target_specs: &[UpstreamTarget]) -> Self {
         Self {
-            targets: (0..target_count).map(|_| TargetHealth::default()).collect(),
+            target_specs: target_specs.to_vec(),
+            targets: (0..target_specs.len())
+                .map(|_| TargetHealth::default())
+                .collect(),
             rr_cursor: 0,
             in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    fn ensure_len(&mut self, target_count: usize) {
-        if self.targets.len() != target_count {
-            self.targets = (0..target_count).map(|_| TargetHealth::default()).collect();
+    fn ensure_targets(&mut self, target_specs: &[UpstreamTarget]) {
+        if self.target_specs != target_specs {
+            self.target_specs = target_specs.to_vec();
+            self.targets = (0..target_specs.len())
+                .map(|_| TargetHealth::default())
+                .collect();
             self.rr_cursor = 0;
         }
     }
@@ -111,8 +118,8 @@ impl UpstreamPoolManager {
         let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
         let state = guard
             .entry(upstream.id)
-            .or_insert_with(|| UpstreamState::new(upstream.targets.len()));
-        state.ensure_len(upstream.targets.len());
+            .or_insert_with(|| UpstreamState::new(&upstream.targets));
+        state.ensure_targets(&upstream.targets);
 
         let max_in_flight = upstream.pool_limits.max_in_flight.max(1);
         if state.in_flight.load(Ordering::Relaxed) >= max_in_flight {
@@ -191,8 +198,8 @@ impl UpstreamPoolManager {
         let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
         let state = guard
             .entry(upstream.id)
-            .or_insert_with(|| UpstreamState::new(upstream.targets.len()));
-        state.ensure_len(upstream.targets.len());
+            .or_insert_with(|| UpstreamState::new(&upstream.targets));
+        state.ensure_targets(&upstream.targets);
 
         if let Some(t) = state.targets.get_mut(target_index) {
             t.consecutive_failures = t.consecutive_failures.saturating_add(1);
@@ -215,7 +222,7 @@ impl UpstreamPoolManager {
         let guard = self.states.lock().expect("upstream pool mutex poisoned");
         let total_targets = upstream.targets.len();
         let healthy_targets = match guard.get(&upstream.id) {
-            Some(state) if state.targets.len() == total_targets => {
+            Some(state) if state.target_specs == upstream.targets => {
                 state.targets.iter().filter(|t| t.is_available(now)).count()
             }
             _ => total_targets,

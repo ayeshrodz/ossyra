@@ -134,6 +134,10 @@ pub fn validate_and_sanitize_request<B>(
         for &name in UNTRUSTED_FORWARDED_HEADERS {
             req.headers_mut().remove(name);
         }
+    } else {
+        // Always strip non-authoritative forwarding headers before upstream even for trusted peers.
+        req.headers_mut().remove("forwarded");
+        req.headers_mut().remove("x-real-ip");
     }
 
     let proto = if is_tls { "https" } else { "http" };
@@ -590,6 +594,7 @@ pub struct StrictH1Io<IO> {
     limits: ListenerLimits,
     max_head_buf: usize,
     head_timeout: Duration,
+    keepalive_idle_timeout: Duration,
     rejected: Arc<Mutex<Option<StatusCode>>>,
     state: H1State,
 }
@@ -602,6 +607,7 @@ enum H1State {
         emit_pos: usize,
         framing: RawH1Framing,
         deadline: Option<Pin<Box<Sleep>>>,
+        deadline_is_idle: bool,
     },
     FixedBody {
         rem: u64,
@@ -639,6 +645,7 @@ impl<IO> StrictH1Io<IO> {
         writer: Arc<tokio::sync::Mutex<WriteHalf<IO>>>,
         limits: ListenerLimits,
         head_timeout: Duration,
+        keepalive_idle_timeout: Duration,
         rejected: Arc<Mutex<Option<StatusCode>>>,
     ) -> Self {
         let max_head_buf = limits.max_total_header_bytes.saturating_add(8 * 1024);
@@ -648,6 +655,7 @@ impl<IO> StrictH1Io<IO> {
             limits,
             max_head_buf,
             head_timeout,
+            keepalive_idle_timeout,
             rejected,
             state: H1State::ReadingHead {
                 buf: Vec::new(),
@@ -656,6 +664,7 @@ impl<IO> StrictH1Io<IO> {
                 emit_pos: 0,
                 framing: RawH1Framing::None,
                 deadline: None,
+                deadline_is_idle: false,
             },
         }
     }
@@ -677,6 +686,7 @@ impl<IO> StrictH1Io<IO> {
             emit_pos: 0,
             framing: RawH1Framing::None,
             deadline: None,
+            deadline_is_idle: false,
         };
     }
 }
@@ -742,6 +752,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                     emit_pos,
                     framing,
                     deadline,
+                    deadline_is_idle,
                 } => {
                     if let Some(end) = *head_end {
                         let avail = &buf[*emit_pos..end];
@@ -816,12 +827,24 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                     let mut tmp_buf = ReadBuf::new(&mut tmp);
                     match Pin::new(&mut this.reader).poll_read(cx, &mut tmp_buf) {
                         Poll::Pending => {
-                            let sleep = deadline.get_or_insert_with(|| {
-                                Box::pin(tokio::time::sleep_until(
-                                    Instant::now() + this.head_timeout,
-                                ))
-                            });
-                            if sleep.as_mut().poll(cx).is_ready() {
+                            let is_idle = buf.is_empty();
+                            if deadline.is_none() || *deadline_is_idle != is_idle {
+                                let dur = if is_idle {
+                                    this.keepalive_idle_timeout
+                                } else {
+                                    this.head_timeout
+                                };
+                                *deadline =
+                                    Some(Box::pin(tokio::time::sleep_until(Instant::now() + dur)));
+                                *deadline_is_idle = is_idle;
+                            }
+                            if let Some(sleep) = deadline.as_mut()
+                                && sleep.as_mut().poll(cx).is_ready()
+                            {
+                                if *deadline_is_idle {
+                                    // 0 bytes received on idle keep-alive -> clean EOF, no unsolicited 408.
+                                    return Poll::Ready(Ok(()));
+                                }
                                 return Poll::Ready(Err(this.fail(StatusCode::REQUEST_TIMEOUT)));
                             }
                             return Poll::Pending;
@@ -834,6 +857,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                                     return Poll::Ready(Ok(()));
                                 }
                                 return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
+                            }
+                            if *deadline_is_idle {
+                                *deadline = None;
+                                *deadline_is_idle = false;
                             }
                             buf.extend_from_slice(tmp_buf.filled());
                         }
@@ -1215,6 +1242,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(w)),
             ListenerLimits::default(),
             Duration::from_secs(2),
+            Duration::from_secs(5),
             Arc::clone(&rejected),
         );
 
@@ -1232,5 +1260,28 @@ mod tests {
             !received.windows(2).any(|w| w == b"XX"),
             "invalid chunk terminator bytes must never be copied into output buffer"
         );
+    }
+
+    #[tokio::test]
+    async fn strict_h1_idle_keepalive_returns_clean_eof_without_408() {
+        let (_client, server) = tokio::io::duplex(256);
+        let (r, w) = tokio::io::split(server);
+        let rejected = Arc::new(Mutex::new(None));
+        let mut strict = StrictH1Io::new(
+            r,
+            Arc::new(tokio::sync::Mutex::new(w)),
+            ListenerLimits::default(),
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            Arc::clone(&rejected),
+        );
+
+        let mut buf = [0u8; 32];
+        let n = strict
+            .read(&mut buf)
+            .await
+            .expect("idle keep-alive must return clean Ok(0) EOF");
+        assert_eq!(n, 0);
+        assert_eq!(*rejected.lock().unwrap(), None);
     }
 }

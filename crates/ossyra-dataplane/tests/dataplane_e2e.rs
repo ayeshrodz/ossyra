@@ -851,3 +851,245 @@ async fn h2_alpn_routing_succeeds_end_to_end() {
     handle.shutdown().await;
     upstream.shutdown().await;
 }
+
+#[tokio::test]
+async fn xff_listener_ignores_forwarded_header_and_strips_non_authoritative_headers() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .unwrap();
+    let listener_id = ListenerId::new();
+    let proxy_id = ossyra_domain::TrustedProxyId::new();
+    let up = make_http_upstream("backend", upstream.addr(), UpstreamTimeouts::default());
+    let app = make_app("api", &["api.ossyra.test"], Some(up.id));
+    let route = make_route(
+        app.id,
+        up.id,
+        PathMatcher::Exact(NormalizedPath::parse("/whoami").unwrap()),
+        &[HttpMethod::Get],
+        None,
+    );
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            listeners: vec![ListenerRuntimePolicy {
+                listener_id,
+                tls: None,
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy {
+                    header_strategy: ossyra_domain::ForwardedHeaderStrategy::XForwardedFor,
+                    max_hops: 2,
+                    strip_untrusted_forwarded_headers: true,
+                },
+                trusted_proxy_ids: vec![proxy_id],
+            }],
+            trusted_proxies: vec![ossyra_domain::TrustedProxy {
+                id: proxy_id,
+                name: "loopback-lb".to_owned(),
+                cidrs: vec![ossyra_domain::IpCidr::v4(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()],
+                source_path: "ossyra.toml".to_owned(),
+            }],
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+
+    let publisher = SnapshotPublisher::new(snapshot, 2);
+    let drops = Arc::new(TelemetryDropCounters::new());
+    let (emitter, _consumer) =
+        telemetry_channel_with_counters(TelemetryConfig::default(), Arc::clone(&drops)).unwrap();
+    let metrics = Arc::new(TelemetryMetrics::new(drops));
+    let health = Arc::new(DataPlaneHealthView::new(Arc::clone(&metrics)));
+
+    let handle = DataPlaneServer::start(
+        DataPlaneConfig {
+            listener_id,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: ListenerTlsMode::PlaintextHttp1,
+            limits: ListenerLimits::default(),
+            timeouts: ListenerTimeouts::default(),
+            ssrf_policy: Arc::new(SsrfPolicy::default()),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            redaction_rules: RedactionRules::default(),
+            dns_resolver: None,
+            upstream_tls_override: None,
+        },
+        publisher.reader(),
+        emitter,
+        metrics,
+        health,
+    )
+    .await
+    .unwrap();
+
+    // Send X-Forwarded-For: 203.0.113.9 alongside spoofed Forwarded: 1.2.3.4 and X-Real-IP: 9.9.9.9.
+    // XForwardedFor listener MUST extract 203.0.113.9 (ignoring Forwarded: 1.2.3.4) and strip
+    // non-authoritative Forwarded & X-Real-IP before forwarding upstream!
+    let resp = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"GET /whoami HTTP/1.1\r\nHost: api.ossyra.test\r\nX-Forwarded-For: 203.0.113.9\r\nForwarded: 1.2.3.4\r\nX-Real-IP: 9.9.9.9\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status_code, Some(200));
+
+    let captured = upstream.captured_requests();
+    assert_eq!(captured.len(), 1);
+    let xff = captured[0]
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+        .map(|(_, v)| v.as_str());
+    assert_eq!(
+        xff,
+        Some("203.0.113.9"),
+        "Forwarded: 1.2.3.4 must NEVER spoof client_ip on an XForwardedFor listener"
+    );
+    assert!(
+        !captured[0].headers.iter().any(
+            |(k, _)| k.eq_ignore_ascii_case("forwarded") || k.eq_ignore_ascii_case("x-real-ip")
+        ),
+        "non-authoritative Forwarded and X-Real-IP headers must be stripped before upstream"
+    );
+
+    handle.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[tokio::test]
+async fn stage2_global_rate_limit_enforced_even_on_404_and_405() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .unwrap();
+    let listener_id = ListenerId::new();
+    let up = make_http_upstream("backend", upstream.addr(), UpstreamTimeouts::default());
+    let app = make_app("api", &["api.ossyra.test"], Some(up.id));
+    let route = make_route(
+        app.id,
+        up.id,
+        PathMatcher::Exact(NormalizedPath::parse("/only-get").unwrap()),
+        &[HttpMethod::Get],
+        None,
+    );
+    let (global_rl_pol, global_rl_ver) = make_policy(
+        PolicyScope::Global,
+        10,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::RateLimit {
+            limit: 1,
+            window_secs: 60,
+            burst: 1,
+            key: RateLimitKey::Global,
+            max_tracked_keys: 16,
+            overflow_policy: RateLimitOverflowPolicy::BoundedOverflowBucket,
+        }),
+        vec![],
+    );
+
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies: vec![(global_rl_pol, global_rl_ver)],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let publisher = SnapshotPublisher::new(snapshot, 2);
+    let drops = Arc::new(TelemetryDropCounters::new());
+    let (emitter, _consumer) =
+        telemetry_channel_with_counters(TelemetryConfig::default(), Arc::clone(&drops)).unwrap();
+    let metrics = Arc::new(TelemetryMetrics::new(drops));
+    let health = Arc::new(DataPlaneHealthView::new(Arc::clone(&metrics)));
+
+    let handle = DataPlaneServer::start(
+        DataPlaneConfig {
+            listener_id,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: ListenerTlsMode::PlaintextHttp1,
+            limits: ListenerLimits::default(),
+            timeouts: ListenerTimeouts::default(),
+            ssrf_policy: Arc::new(SsrfPolicy::default()),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            redaction_rules: RedactionRules::default(),
+            dns_resolver: None,
+            upstream_tls_override: None,
+        },
+        publisher.reader(),
+        emitter,
+        metrics,
+        health,
+    )
+    .await
+    .unwrap();
+
+    // 1st request to missing path consumes the 1-token Global rate limit and returns 404.
+    let r1 = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"GET /does-not-exist HTTP/1.1\r\nHost: api.ossyra.test\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.status_code, Some(404));
+
+    // 2nd request to missing path MUST return 429 Too Many Requests (Stage 2 Global RL enforced on 404).
+    let r2 = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"GET /does-not-exist HTTP/1.1\r\nHost: api.ossyra.test\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.status_code, Some(429));
+
+    // 3rd request with disallowed method on /only-get MUST ALSO return 429 (Stage 2 Global RL enforced on 405).
+    let r3 = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"POST /only-get HTTP/1.1\r\nHost: api.ossyra.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.status_code, Some(429));
+
+    handle.shutdown().await;
+    upstream.shutdown().await;
+}
+
+#[test]
+fn upstream_pool_resets_circuit_breaker_when_target_replaced_with_same_len() {
+    use ossyra_dataplane::{UpstreamPoolError, UpstreamPoolManager};
+
+    let mgr = UpstreamPoolManager::new();
+    let t0 = Instant::now();
+    let mut up = make_http_upstream(
+        "svc",
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080),
+        UpstreamTimeouts::default(),
+    );
+    up.circuit_breaker = CircuitBreakerConfig {
+        consecutive_failures: 1,
+        open_duration_ms: 60_000,
+    };
+
+    mgr.record_failure(&up, 0, t0);
+    assert!(matches!(
+        mgr.select_target(&up, t0),
+        Err(UpstreamPoolError::CircuitOpen(_))
+    ));
+
+    // Replace target 0 with a brand-new target (same targets.len() == 1) -> stale circuit breaker MUST reset!
+    up.targets[0].port = 9090;
+    let lease = mgr
+        .select_target(&up, t0)
+        .expect("replacing circuit-broken target must reset stale circuit breaker");
+    assert_eq!(lease.target.port, 9090);
+}
