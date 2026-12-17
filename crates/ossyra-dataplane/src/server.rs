@@ -1,0 +1,898 @@
+//! Production edge reverse-proxy server wiring `SnapshotReader`, `ossyra-policy`, `RateLimiter`,
+//! `UpstreamPoolManager`, `UpstreamTransportPool`, and non-blocking `TelemetryEmitter`.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use http::{HeaderValue, Request, Response, StatusCode, Uri, Version, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
+use ossyra_domain::{
+    AdvisoryAction, HttpMethod, ListenerId, ListenerLimits, ListenerTimeouts, NormalizedPath,
+    Provenance, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
+};
+use ossyra_policy::{EvaluationDecision, EvaluationRequest, SnapshotReader, evaluate};
+use ossyra_telemetry::{
+    DataPlaneHealthView, PolicyDecisionAction, RedactionRules, SecurityEvent, TelemetryEmitter,
+    TelemetryMetrics, TrafficEvent, UpstreamErrorReason,
+};
+use rustls::{ClientConfig, ServerConfig};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::warn;
+
+use crate::http_hygiene::{StrictH1Io, sanitize_response_headers, validate_and_sanitize_request};
+use crate::rate_limit::{RateLimitDecision, RateLimitRequestContext, RateLimiter};
+use crate::tls::{ConnectionContext, canonicalize_hostname, validate_sni_host_match};
+use crate::transport::{
+    BoxBody, DnsResolver, IdleTimeoutBody, SystemDnsResolver, TransportError, UpstreamTransport,
+    UpstreamTransportPool,
+};
+use crate::upstream_pool::{UpstreamPoolError, UpstreamPoolManager};
+
+/// Result of [`DataPlaneHandle::shutdown_graceful`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownOutcome {
+    /// All in-flight connections drained cleanly before the deadline.
+    DrainedCleanly,
+    /// Drain deadline expired before all in-flight connections completed.
+    DrainDeadlineExceeded,
+}
+
+/// Listener TLS mode (plaintext HTTP/1.1 or lock-free rotatable TLS ALPN).
+#[derive(Clone)]
+pub enum ListenerTlsMode {
+    PlaintextHttp1,
+    TlsAlpn {
+        server_config: Arc<ArcSwap<ServerConfig>>,
+        require_sni: bool,
+    },
+}
+
+impl ListenerTlsMode {
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::TlsAlpn { .. })
+    }
+
+    fn require_sni(&self) -> bool {
+        match self {
+            Self::PlaintextHttp1 => false,
+            Self::TlsAlpn { require_sni, .. } => *require_sni,
+        }
+    }
+}
+
+/// Configuration for starting a [`DataPlaneServer`] listener.
+pub struct DataPlaneConfig {
+    pub listener_id: ListenerId,
+    pub bind_addr: SocketAddr,
+    pub tls: ListenerTlsMode,
+    pub limits: ListenerLimits,
+    pub timeouts: ListenerTimeouts,
+    pub ssrf_policy: Arc<SsrfPolicy>,
+    pub shutdown_drain_timeout: Duration,
+    pub redaction_rules: RedactionRules,
+    pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    pub upstream_tls_override: Option<Arc<ClientConfig>>,
+}
+
+/// Running data-plane server handle.
+pub struct DataPlaneHandle {
+    addr: SocketAddr,
+    accept_cancel: CancellationToken,
+    force_cancel: CancellationToken,
+    graceful_rx: Option<tokio::sync::oneshot::Receiver<GracefulShutdown>>,
+    tracker: TaskTracker,
+}
+
+impl DataPlaneHandle {
+    /// Returns the bound listener address.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops accepting new connections and immediately cancels active tasks.
+    pub async fn shutdown(mut self) {
+        self.accept_cancel.cancel();
+        self.force_cancel.cancel();
+        let _ = self.graceful_rx.take();
+        self.tracker.close();
+        self.tracker.wait().await;
+    }
+
+    /// Stops accepting new connections and waits up to `drain_timeout` for in-flight
+    /// requests to complete cleanly before force-cancelling remaining tasks.
+    pub async fn shutdown_graceful(mut self, drain_timeout: Duration) -> ShutdownOutcome {
+        self.accept_cancel.cancel();
+        let outcome = if let Some(rx) = self.graceful_rx.take() {
+            match tokio::time::timeout(drain_timeout, async move {
+                if let Ok(graceful) = rx.await {
+                    graceful.shutdown().await;
+                }
+            })
+            .await
+            {
+                Ok(()) => ShutdownOutcome::DrainedCleanly,
+                Err(_) => {
+                    self.force_cancel.cancel();
+                    ShutdownOutcome::DrainDeadlineExceeded
+                }
+            }
+        } else {
+            ShutdownOutcome::DrainedCleanly
+        };
+        self.tracker.close();
+        self.tracker.wait().await;
+        outcome
+    }
+}
+
+impl Drop for DataPlaneHandle {
+    fn drop(&mut self) {
+        self.accept_cancel.cancel();
+        self.force_cancel.cancel();
+    }
+}
+
+struct SharedState {
+    listener_id: ListenerId,
+    is_tls: bool,
+    require_sni: bool,
+    limits: ListenerLimits,
+    timeouts: ListenerTimeouts,
+    snapshots: SnapshotReader,
+    rate_limiter: RateLimiter,
+    pool_mgr: UpstreamPoolManager,
+    transport_pool: UpstreamTransportPool,
+    upstream_tls_override: Option<Arc<ClientConfig>>,
+    telemetry: TelemetryEmitter,
+    redaction_rules: RedactionRules,
+    metrics: Arc<TelemetryMetrics>,
+    health: Arc<DataPlaneHealthView>,
+}
+
+/// Production edge data-plane server.
+pub struct DataPlaneServer;
+
+impl DataPlaneServer {
+    /// Binds and starts the production edge data-plane listener.
+    pub async fn start(
+        config: DataPlaneConfig,
+        snapshots: SnapshotReader,
+        telemetry: TelemetryEmitter,
+        metrics: Arc<TelemetryMetrics>,
+        health: Arc<DataPlaneHealthView>,
+    ) -> std::io::Result<DataPlaneHandle> {
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        let addr = listener.local_addr()?;
+
+        let initial_gen = snapshots.load().metadata.generation;
+        health.set_snapshot_generation(initial_gen);
+
+        let resolver = config
+            .dns_resolver
+            .unwrap_or_else(|| Arc::new(SystemDnsResolver));
+        let transport_pool = UpstreamTransportPool::new(Arc::clone(&config.ssrf_policy), resolver);
+
+        let shared = Arc::new(SharedState {
+            listener_id: config.listener_id,
+            is_tls: config.tls.is_tls(),
+            require_sni: config.tls.require_sni(),
+            limits: config.limits,
+            timeouts: config.timeouts,
+            snapshots,
+            rate_limiter: RateLimiter::new(),
+            pool_mgr: UpstreamPoolManager::new(),
+            transport_pool,
+            upstream_tls_override: config.upstream_tls_override,
+            telemetry,
+            redaction_rules: config.redaction_rules,
+            metrics,
+            health,
+        });
+
+        let tls_mode = config.tls;
+        let accept_cancel = CancellationToken::new();
+        let force_cancel = CancellationToken::new();
+        let graceful = GracefulShutdown::new();
+        let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel();
+        let tracker = TaskTracker::new();
+        let loop_accept_cancel = accept_cancel.clone();
+        let loop_force_cancel = force_cancel.clone();
+        let accept_tracker = tracker.clone();
+
+        tracker.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = loop_accept_cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, peer)) = res else {
+                            break;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let state = Arc::clone(&shared);
+                        let mode = tls_mode.clone();
+                        let conn_cancel = loop_force_cancel.clone();
+                        let conn_watcher = graceful.watcher();
+
+                        accept_tracker.spawn(async move {
+                            state.metrics.inc_active_connections();
+                            let _conn_guard = ConnectionMetricGuard(Arc::clone(&state.metrics));
+
+                            match mode {
+                                ListenerTlsMode::PlaintextHttp1 => {
+                                    let conn_ctx = ConnectionContext {
+                                        peer_addr: peer,
+                                        tls_sni: None,
+                                        tls_version: None,
+                                    };
+                                    serve_strict_h1(
+                                        stream,
+                                        conn_ctx,
+                                        state,
+                                        conn_cancel,
+                                        conn_watcher,
+                                    )
+                                    .await;
+                                }
+                                ListenerTlsMode::TlsAlpn { server_config, .. } => {
+                                    let tls_timeout =
+                                        Duration::from_millis(state.timeouts.tls_handshake_ms);
+                                    let acceptor = TlsAcceptor::from(server_config.load_full());
+                                    let tls_stream = tokio::select! {
+                                        () = conn_cancel.cancelled() => return,
+                                        res = tokio::time::timeout(tls_timeout, acceptor.accept(stream)) => {
+                                            match res {
+                                                Ok(Ok(s)) => s,
+                                                _ => return,
+                                            }
+                                        }
+                                    };
+                                    let (_, server_conn) = tls_stream.get_ref();
+                                    let conn_ctx = ConnectionContext {
+                                        peer_addr: peer,
+                                        tls_sni: server_conn
+                                            .server_name()
+                                            .and_then(canonicalize_hostname),
+                                        tls_version: server_conn.protocol_version(),
+                                    };
+
+                                    if server_conn.alpn_protocol() == Some(&b"h2"[..]) {
+                                        let io = TokioIo::new(tls_stream);
+                                        let h2_state = Arc::clone(&state);
+                                        let svc = service_fn(move |req: Request<Incoming>| {
+                                            let st = Arc::clone(&h2_state);
+                                            let ctx = conn_ctx.clone();
+                                            async move {
+                                                Ok::<_, Infallible>(
+                                                    handle_request(req, ctx, st, None).await,
+                                                )
+                                            }
+                                        });
+                                        let mut h2_builder =
+                                            http2::Builder::new(TokioExecutor::new());
+                                        h2_builder.max_concurrent_streams(
+                                            state.limits.h2_max_concurrent_streams,
+                                        );
+                                        h2_builder.max_header_list_size(
+                                            u32::try_from(state.limits.max_total_header_bytes)
+                                                .unwrap_or(u32::MAX),
+                                        );
+                                        let conn = h2_builder.serve_connection(io, svc);
+                                        let watched = conn_watcher.watch(conn);
+                                        tokio::select! {
+                                            _ = watched => {}
+                                            () = conn_cancel.cancelled() => {}
+                                        }
+                                    } else {
+                                        serve_strict_h1(
+                                            tls_stream,
+                                            conn_ctx,
+                                            state,
+                                            conn_cancel,
+                                            conn_watcher,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            let _ = graceful_tx.send(graceful);
+        });
+
+        Ok(DataPlaneHandle {
+            addr,
+            accept_cancel,
+            force_cancel,
+            graceful_rx: Some(graceful_rx),
+            tracker,
+        })
+    }
+}
+
+struct ConnectionMetricGuard(Arc<TelemetryMetrics>);
+
+impl Drop for ConnectionMetricGuard {
+    fn drop(&mut self) {
+        self.0.dec_active_connections();
+    }
+}
+
+async fn serve_strict_h1<IO>(
+    stream: IO,
+    conn_ctx: ConnectionContext,
+    state: Arc<SharedState>,
+    conn_cancel: CancellationToken,
+    conn_watcher: Watcher,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, write_half) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(write_half));
+    let rejected: Arc<Mutex<Option<StatusCode>>> = Arc::new(Mutex::new(None));
+    let head_timeout = Duration::from_millis(state.timeouts.header_read_ms);
+
+    let strict_io = StrictH1Io::new(
+        read_half,
+        Arc::clone(&writer),
+        state.limits,
+        head_timeout,
+        Arc::clone(&rejected),
+    );
+    let io = TokioIo::new(strict_io);
+
+    let svc_rejected = Arc::clone(&rejected);
+    let svc_state = Arc::clone(&state);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&svc_state);
+        let ctx = conn_ctx.clone();
+        let rej = Arc::clone(&svc_rejected);
+        async move { Ok::<_, Infallible>(handle_request(req, ctx, st, Some(rej)).await) }
+    });
+
+    let mut h1_builder = http1::Builder::new();
+    h1_builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(head_timeout)
+        .max_headers(state.limits.max_header_count)
+        .max_buf_size(state.limits.max_total_header_bytes.saturating_add(8 * 1024))
+        .keep_alive(true);
+
+    let conn = h1_builder.serve_connection(io, svc);
+    let watched = conn_watcher.watch(conn);
+    tokio::select! {
+        res = watched => {
+            if res.is_err() {
+                let status = rejected.lock().expect("rejected lock").take();
+                if let Some(status) = status {
+                    let mut w = writer.lock().await;
+                    let _ = write_raw_h1_error(&mut *w, status).await;
+                    let _ = w.shutdown().await;
+                }
+            }
+        }
+        () = conn_cancel.cancelled() => {}
+    }
+}
+
+async fn write_raw_h1_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: StatusCode,
+) -> std::io::Result<()> {
+    let reason = status.canonical_reason().unwrap_or("Error");
+    let raw = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        status.as_u16(),
+        reason
+    );
+    writer.write_all(raw.as_bytes()).await?;
+    writer.flush().await
+}
+
+fn now_timestamp() -> Timestamp {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0i64, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    Timestamp::from_epoch_nanos(nanos)
+}
+
+async fn handle_request(
+    mut req: Request<Incoming>,
+    conn_ctx: ConnectionContext,
+    state: Arc<SharedState>,
+    h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
+) -> Response<BoxBody> {
+    let started = Instant::now();
+    let now_ts = now_timestamp();
+    let downstream_version = req.version();
+
+    let snapshot = state.snapshots.load();
+    let snapshot_gen = snapshot.metadata.generation;
+    state.health.set_snapshot_generation(snapshot_gen);
+
+    let raw_path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str)
+        .to_owned();
+    let raw_path = req.uri().path().to_owned();
+    let raw_query = req.uri().query().map(str::to_owned);
+
+    let domain_method = match HttpMethod::parse(req.method().as_str()) {
+        Ok(m) => m,
+        Err(_) => {
+            state
+                .metrics
+                .record_request(StatusCode::METHOD_NOT_ALLOWED.as_u16(), &HttpMethod::Get);
+            return reject_response(StatusCode::METHOD_NOT_ALLOWED, downstream_version);
+        }
+    };
+
+    // Extract client IP via per-listener CompiledTrustedProxyMap BEFORE stripping headers.
+    let raw_fwd_values: Vec<String> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .chain(req.headers().get_all("forwarded").iter())
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+    let raw_fwd_refs: Vec<&str> = raw_fwd_values.iter().map(String::as_str).collect();
+    let ip_resolution = snapshot.trusted_proxies.extract_client_ip(
+        state.listener_id,
+        conn_ctx.peer_addr.ip(),
+        &raw_fwd_refs,
+    );
+
+    // Stage 1: RFC-strict HTTP framing & header hygiene.
+    let effective_host = match validate_and_sanitize_request(
+        &mut req,
+        state.is_tls,
+        Some(ip_resolution.client_ip),
+        ip_resolution.strip_forwarded_headers,
+        state.limits,
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let status = err.status_code();
+            state
+                .metrics
+                .record_request(status.as_u16(), &domain_method);
+            return reject_response(status, downstream_version);
+        }
+    };
+
+    if state.is_tls
+        && let Err(status) = validate_sni_host_match(&conn_ctx, &effective_host, state.require_sni)
+    {
+        state
+            .metrics
+            .record_request(status.as_u16(), &domain_method);
+        return reject_response(status, downstream_version);
+    }
+
+    let Some(canonical_host) = canonicalize_hostname(&effective_host) else {
+        state
+            .metrics
+            .record_request(StatusCode::BAD_REQUEST.as_u16(), &domain_method);
+        return reject_response(StatusCode::BAD_REQUEST, downstream_version);
+    };
+
+    // D-04 path normalization (try strict first, fall back to opt-in only so evaluator can check
+    // per-route `allow_encoded_slashes` and fail closed with 400 if disallowed).
+    let normalized_path = match NormalizedPath::parse(&raw_path) {
+        Ok(p) => p,
+        Err(_) => match NormalizedPath::parse_with_encoded_slash_opt_in(&raw_path) {
+            Ok(p) => p,
+            Err(_) => {
+                state
+                    .metrics
+                    .record_request(StatusCode::BAD_REQUEST.as_u16(), &domain_method);
+                return reject_response(StatusCode::BAD_REQUEST, downstream_version);
+            }
+        },
+    };
+
+    // Snapshot headers for policy & rate-limit evaluation.
+    let header_pairs: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_owned(), s.to_owned()))
+        })
+        .collect();
+    let header_refs: Vec<(&str, &str)> = header_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let eval_req = EvaluationRequest {
+        host: &canonical_host,
+        path: &normalized_path,
+        method: &domain_method,
+        headers: &header_refs,
+        now: now_ts,
+    };
+
+    // Stages 2-6: Deterministic ossyra-policy evaluation.
+    let decision = evaluate(&snapshot, &eval_req);
+
+    let redacted_path = state
+        .redaction_rules
+        .redact_path_and_query(&raw_path_and_query);
+    let redacted_headers = state
+        .redaction_rules
+        .redact_headers(header_refs.iter().copied());
+
+    let mut matched_app_id = None;
+    let mut matched_route_id = None;
+    let mut matched_upstream_id = None;
+
+    let response = match decision {
+        EvaluationDecision::Deny {
+            status_code,
+            reason_code,
+            policy_id,
+            version_id,
+            ..
+        } => {
+            state
+                .metrics
+                .record_policy_decision(PolicyDecisionAction::Deny);
+            let _ = state.telemetry.try_emit_security(SecurityEvent {
+                id: SecurityEventId::new(),
+                timestamp: now_ts,
+                category: SecurityEventCategory::PolicyViolation,
+                severity: Severity::Medium,
+                provenance: Provenance::Declared,
+                listener_id: Some(state.listener_id),
+                application_id: None,
+                route_id: None,
+                policy_id: Some(policy_id),
+                policy_version_id: Some(version_id),
+                action: "deny".to_owned(),
+                reason: reason_code,
+                path: Some(redacted_path.clone()),
+                snapshot_generation: snapshot_gen,
+            });
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FORBIDDEN);
+            reject_response(status, downstream_version)
+        }
+        EvaluationDecision::TemporaryRestriction {
+            reason_code,
+            policy_id,
+            version_id,
+            ..
+        } => {
+            state
+                .metrics
+                .record_policy_decision(PolicyDecisionAction::TemporaryRestriction);
+            let _ = state.telemetry.try_emit_security(SecurityEvent {
+                id: SecurityEventId::new(),
+                timestamp: now_ts,
+                category: SecurityEventCategory::PolicyViolation,
+                severity: Severity::High,
+                provenance: Provenance::Declared,
+                listener_id: Some(state.listener_id),
+                application_id: None,
+                route_id: None,
+                policy_id: Some(policy_id),
+                policy_version_id: Some(version_id),
+                action: "temporary_restriction".to_owned(),
+                reason: reason_code,
+                path: Some(redacted_path.clone()),
+                snapshot_generation: snapshot_gen,
+            });
+            reject_response(StatusCode::FORBIDDEN, downstream_version)
+        }
+        EvaluationDecision::NotFound { .. } => {
+            reject_response(StatusCode::NOT_FOUND, downstream_version)
+        }
+        EvaluationDecision::MethodNotAllowed {
+            allowed_methods, ..
+        } => {
+            let mut resp = reject_response(StatusCode::METHOD_NOT_ALLOWED, downstream_version);
+            let allow_str = allowed_methods
+                .iter()
+                .map(HttpMethod::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Ok(val) = HeaderValue::from_str(&allow_str) {
+                resp.headers_mut().insert(header::ALLOW, val);
+            }
+            resp
+        }
+        EvaluationDecision::InvalidRewrittenPath { .. } => {
+            reject_response(StatusCode::BAD_REQUEST, downstream_version)
+        }
+        EvaluationDecision::Forward {
+            route_id,
+            application_id,
+            upstream_id,
+            rewritten_path,
+            rate_limits,
+            advisories,
+        } => {
+            matched_app_id = Some(application_id);
+            matched_route_id = Some(route_id);
+            matched_upstream_id = Some(upstream_id);
+
+            // Emit orthogonal advisory events non-blockingly.
+            for adv in advisories {
+                state
+                    .metrics
+                    .record_policy_decision(PolicyDecisionAction::Advisory);
+                if let AdvisoryAction::EmitSecurityEvent { category, severity } = adv.action {
+                    let _ = state.telemetry.try_emit_security(SecurityEvent {
+                        id: SecurityEventId::new(),
+                        timestamp: now_ts,
+                        category,
+                        severity,
+                        provenance: Provenance::Observed,
+                        listener_id: Some(state.listener_id),
+                        application_id: Some(application_id),
+                        route_id: Some(route_id),
+                        policy_id: Some(adv.policy_id),
+                        policy_version_id: Some(adv.version_id),
+                        action: "advisory".to_owned(),
+                        reason: "policy_advisory".to_owned(),
+                        path: Some(redacted_path.clone()),
+                        snapshot_generation: snapshot_gen,
+                    });
+                }
+            }
+
+            // Enforce ALL collected non-bypassable D-05 rate limits.
+            let rl_ctx = RateLimitRequestContext {
+                application_id: Some(application_id),
+                route_id: Some(route_id),
+                client_ip: ip_resolution.client_ip,
+                trusted_identity: None,
+                trusted_tenant: None,
+                headers: &header_refs,
+            };
+            let mut rl_rejected: Option<u64> = None;
+            for rule in &rate_limits {
+                match state.rate_limiter.check(rule, &rl_ctx, started) {
+                    RateLimitDecision::Allow => {}
+                    RateLimitDecision::AllowWithOverflowAlert => {
+                        let _ = state.telemetry.try_emit_security(SecurityEvent {
+                            id: SecurityEventId::new(),
+                            timestamp: now_ts,
+                            category: SecurityEventCategory::RateLimit,
+                            severity: Severity::Medium,
+                            provenance: Provenance::Observed,
+                            listener_id: Some(state.listener_id),
+                            application_id: Some(application_id),
+                            route_id: Some(route_id),
+                            policy_id: Some(rule.policy_id),
+                            policy_version_id: Some(rule.version_id),
+                            action: "rate_limit_overflow_fail_open".to_owned(),
+                            reason: "max_tracked_keys_exceeded".to_owned(),
+                            path: Some(redacted_path.clone()),
+                            snapshot_generation: snapshot_gen,
+                        });
+                    }
+                    RateLimitDecision::Reject {
+                        scope,
+                        retry_after_secs,
+                    } => {
+                        state.metrics.record_rate_limit_rejection(scope);
+                        state
+                            .metrics
+                            .record_policy_decision(PolicyDecisionAction::RateLimit);
+                        let _ = state.telemetry.try_emit_security(SecurityEvent {
+                            id: SecurityEventId::new(),
+                            timestamp: now_ts,
+                            category: SecurityEventCategory::RateLimit,
+                            severity: Severity::Low,
+                            provenance: Provenance::Declared,
+                            listener_id: Some(state.listener_id),
+                            application_id: Some(application_id),
+                            route_id: Some(route_id),
+                            policy_id: Some(rule.policy_id),
+                            policy_version_id: Some(rule.version_id),
+                            action: "rate_limit".to_owned(),
+                            reason: format!("rate_limit_exceeded:{}", scope.as_label()),
+                            path: Some(redacted_path.clone()),
+                            snapshot_generation: snapshot_gen,
+                        });
+                        rl_rejected = Some(retry_after_secs);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(retry_after) = rl_rejected {
+                let mut resp = reject_response(StatusCode::TOO_MANY_REQUESTS, downstream_version);
+                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                resp
+            } else {
+                state
+                    .metrics
+                    .record_policy_decision(PolicyDecisionAction::Allow);
+                forward_to_upstream(
+                    req,
+                    downstream_version,
+                    &snapshot,
+                    upstream_id,
+                    &rewritten_path,
+                    raw_query.as_deref(),
+                    &state,
+                    h1_rejected,
+                    started,
+                )
+                .await
+            }
+        }
+    };
+
+    let status_u16 = response.status().as_u16();
+    state.metrics.record_request(status_u16, &domain_method);
+
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let _ = state.telemetry.try_emit_traffic(TrafficEvent {
+        timestamp: now_ts,
+        listener_id: Some(state.listener_id),
+        application_id: matched_app_id,
+        route_id: matched_route_id,
+        upstream_id: matched_upstream_id,
+        method: domain_method,
+        path: redacted_path,
+        status_code: status_u16,
+        duration_us,
+        request_bytes: 0,
+        response_bytes: 0,
+        headers: redacted_headers,
+        snapshot_generation: snapshot_gen,
+    });
+
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_to_upstream(
+    mut req: Request<Incoming>,
+    downstream_version: Version,
+    snapshot: &ossyra_policy::CompiledRuntimeSnapshot,
+    upstream_id: ossyra_domain::UpstreamId,
+    rewritten_path: &NormalizedPath,
+    raw_query: Option<&str>,
+    state: &SharedState,
+    h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
+    now: Instant,
+) -> Response<BoxBody> {
+    let Some(upstream) = snapshot.upstreams.get(&upstream_id) else {
+        state
+            .metrics
+            .record_upstream_error(UpstreamErrorReason::Other);
+        return reject_response(StatusCode::BAD_GATEWAY, downstream_version);
+    };
+
+    let lease = match state.pool_mgr.select_target(upstream, now) {
+        Ok(l) => l,
+        Err(UpstreamPoolError::CircuitOpen(_)) => {
+            state
+                .metrics
+                .record_upstream_error(UpstreamErrorReason::CircuitOpen);
+            return reject_response(StatusCode::SERVICE_UNAVAILABLE, downstream_version);
+        }
+        Err(_) => {
+            state
+                .metrics
+                .record_upstream_error(UpstreamErrorReason::Other);
+            return reject_response(StatusCode::SERVICE_UNAVAILABLE, downstream_version);
+        }
+    };
+
+    let transport = match state.transport_pool.get_or_build(
+        upstream,
+        &lease.target,
+        state.upstream_tls_override.clone(),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            warn!(error = %err, "failed to build upstream transport");
+            state
+                .pool_mgr
+                .record_failure(upstream, lease.target_index, now);
+            state
+                .metrics
+                .record_upstream_error(UpstreamErrorReason::Other);
+            return reject_response(StatusCode::BAD_GATEWAY, downstream_version);
+        }
+    };
+
+    let new_pq = match raw_query {
+        Some(q) => format!("{}?{q}", rewritten_path.as_str()),
+        None => rewritten_path.as_str().to_owned(),
+    };
+    if let Ok(uri) = new_pq.parse::<Uri>() {
+        *req.uri_mut() = uri;
+    }
+
+    let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
+    let boxed_req = req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
+
+    match transport.send(boxed_req).await {
+        Ok(mut resp) => {
+            if let Some(ref rej) = h1_rejected
+                && let Some(client_status) = rej.lock().expect("rejected lock").take()
+            {
+                return reject_response(client_status, downstream_version);
+            }
+            state.pool_mgr.record_success(upstream, lease.target_index);
+            sanitize_response_headers(resp.headers_mut(), downstream_version);
+            *resp.version_mut() = downstream_version;
+            resp
+        }
+        Err(err) => {
+            if let Some(ref rej) = h1_rejected
+                && let Some(client_status) = rej.lock().expect("rejected lock").take()
+            {
+                return reject_response(client_status, downstream_version);
+            }
+            match err {
+                TransportError::ClientBodyTimeout => {
+                    reject_response(StatusCode::REQUEST_TIMEOUT, downstream_version)
+                }
+                TransportError::UpstreamTimeout(_) => {
+                    state
+                        .pool_mgr
+                        .record_failure(upstream, lease.target_index, Instant::now());
+                    state
+                        .metrics
+                        .record_upstream_error(UpstreamErrorReason::Timeout);
+                    reject_response(StatusCode::GATEWAY_TIMEOUT, downstream_version)
+                }
+                TransportError::SsrfBlocked(_) => {
+                    state
+                        .metrics
+                        .record_upstream_error(UpstreamErrorReason::SsrfBlocked);
+                    reject_response(StatusCode::BAD_GATEWAY, downstream_version)
+                }
+                TransportError::InvalidUri(_) | TransportError::Upstream(_) => {
+                    state
+                        .pool_mgr
+                        .record_failure(upstream, lease.target_index, Instant::now());
+                    state
+                        .metrics
+                        .record_upstream_error(UpstreamErrorReason::Connect);
+                    reject_response(StatusCode::BAD_GATEWAY, downstream_version)
+                }
+            }
+        }
+    }
+}
+
+fn reject_response(status: StatusCode, version: Version) -> Response<BoxBody> {
+    let body = Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.version_mut() = version;
+    if version != Version::HTTP_2 {
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}

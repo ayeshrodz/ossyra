@@ -1,0 +1,36 @@
+[package]
+name = "ossyra-dataplane"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+ossyra-domain = { path = "../ossyra-domain", version = "0.0.0" }
+ossyra-policy = { path = "../ossyra-policy", version = "0.0.0" }
+ossyra-telemetry = { path = "../ossyra-telemetry", version = "0.0.0" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ossyra-domain = { path = "../ossyra-domain", version = "0.0.0", features = ["test-support"] }
+ossyra-test-harness = { path = "../ossyra-test-harness", version = "0.0.0" }
+rcgen.workspace = true
