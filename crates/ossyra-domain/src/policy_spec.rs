@@ -27,7 +27,7 @@ pub enum PolicyScope {
     Route(RouteId),
 }
 
-/// Policy version lifecycle state machine.
+/// Policy version lifecycle state machine (ADR-0003 §3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PolicyLifecycleState {
     Proposed,
@@ -39,6 +39,8 @@ pub enum PolicyLifecycleState {
     Active,
     Paused,
     RolledBack,
+    Expired,
+    Reassessed,
 }
 
 /// Risk class assigned to a security policy.
@@ -139,11 +141,11 @@ impl RateLimitKey {
     }
 }
 
-/// Overflow behavior when rate-limit cardinality exceeds `max_tracked_keys`.
+/// Overflow behavior when rate-limit cardinality exceeds `max_tracked_keys` (Decision D-05).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum RateLimitOverflowPolicy {
-    BoundedOverflowBucket,
     #[default]
+    BoundedOverflowBucket,
     FailClosed,
     FailOpenWithAlert,
 }
@@ -198,6 +200,7 @@ pub enum PolicyCondition {
 
 /// Reference to supporting evidence for a policy proposal.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceRef {
     pub kind: String,
     pub reference_id: String,
@@ -205,6 +208,7 @@ pub struct EvidenceRef {
 
 /// Audited human/operator approval record attached to a [`PolicyVersion`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalRecord {
     pub approved_by: ActorRef,
     pub approval_audit_id: AuditRecordId,
@@ -214,6 +218,7 @@ pub struct ApprovalRecord {
 
 /// Top-level logical security policy entity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityPolicy {
     pub id: SecurityPolicyId,
     pub name: String,
@@ -230,6 +235,7 @@ pub struct SecurityPolicy {
 
 /// Immutable versioned policy specification governed by [`PolicyLifecycleState`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyVersion {
     pub id: PolicyVersionId,
     pub policy_id: SecurityPolicyId,
@@ -304,7 +310,24 @@ mod tests {
         );
         assert_eq!(
             RateLimitOverflowPolicy::default(),
-            RateLimitOverflowPolicy::FailClosed
+            RateLimitOverflowPolicy::BoundedOverflowBucket
         );
+    }
+
+    #[test]
+    fn policy_structs_reject_unknown_fields_and_support_expired_reassessed_states() {
+        let bad = r#"{"kind":"event","reference_id":"1","extra":123}"#;
+        assert!(serde_json::from_str::<EvidenceRef>(bad).is_err());
+
+        for state in [
+            PolicyLifecycleState::Expired,
+            PolicyLifecycleState::Reassessed,
+        ] {
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PolicyLifecycleState>(&json).unwrap(),
+                state
+            );
+        }
     }
 }

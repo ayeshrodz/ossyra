@@ -2,25 +2,30 @@
 //! against IPv4-mapped IPv6 CIDRs, NAT64 `64:ff9b::/96`, IPv4-translated `::ffff:0:0:0/96`,
 //! deprecated `::/96`, and AWS IPv6 IMDS `fd00:ec2::254`).
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::provenance::ConfigOrigin;
 
-/// Pure-Rust IPv4/IPv6 CIDR network matcher.
-///
-/// IPv4-mapped IPv6 CIDRs (`::ffff:0:0/96` with `prefix_len >= 96`) are normalized to IPv4 on
-/// construction so allowlists cannot accidentally fail to match canonicalized IPv4 targets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum IpCidr {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum IpCidrInner {
     V4 { network: u32, prefix_len: u8 },
     V6 { network: u128, prefix_len: u8 },
 }
 
+/// Pure-Rust IPv4/IPv6 CIDR network matcher with private validated internals.
+///
+/// IPv4-mapped IPv6 CIDRs (`::ffff:0:0/96` with `prefix_len >= 96`) are normalized to IPv4 on
+/// construction and deserialization so allowlists always match canonicalized IPv4 targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct IpCidr(IpCidrInner);
+
 impl IpCidr {
-    /// Constructs an IPv4 CIDR block.
+    /// Constructs an IPv4 CIDR block, masking host bits.
     pub fn v4(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, SsrfError> {
         if prefix_len > 32 {
             return Err(SsrfError::InvalidCidr("IPv4 prefix length exceeds 32"));
@@ -30,14 +35,14 @@ impl IpCidr {
         } else {
             u32::MAX << (32 - prefix_len)
         };
-        Ok(Self::V4 {
+        Ok(Self(IpCidrInner::V4 {
             network: u32::from(addr) & mask,
             prefix_len,
-        })
+        }))
     }
 
-    /// Constructs an IPv6 CIDR block (normalizing IPv4-mapped IPv6 CIDRs with `prefix_len >= 96`
-    /// to their canonical IPv4 equivalent).
+    /// Constructs an IPv6 CIDR block, masking host bits and normalizing IPv4-mapped IPv6 CIDRs
+    /// (`prefix_len >= 96`) to their canonical IPv4 equivalent.
     pub fn v6(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, SsrfError> {
         if prefix_len > 128 {
             return Err(SsrfError::InvalidCidr("IPv6 prefix length exceeds 128"));
@@ -52,32 +57,56 @@ impl IpCidr {
         } else {
             u128::MAX << (128 - prefix_len)
         };
-        Ok(Self::V6 {
+        Ok(Self(IpCidrInner::V6 {
             network: u128::from(addr) & mask,
             prefix_len,
-        })
+        }))
+    }
+
+    /// Returns the masked network IP address.
+    #[must_use]
+    pub const fn network_ip(&self) -> IpAddr {
+        match self.0 {
+            IpCidrInner::V4 { network, .. } => IpAddr::V4(Ipv4Addr::from_bits(network)),
+            IpCidrInner::V6 { network, .. } => IpAddr::V6(Ipv6Addr::from_bits(network)),
+        }
     }
 
     /// Returns the prefix length.
     #[must_use]
     pub const fn prefix_len(&self) -> u8 {
-        match *self {
-            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => prefix_len,
+        match self.0 {
+            IpCidrInner::V4 { prefix_len, .. } | IpCidrInner::V6 { prefix_len, .. } => prefix_len,
         }
+    }
+
+    /// Returns `true` if this is an IPv4 CIDR.
+    #[must_use]
+    pub const fn is_v4(&self) -> bool {
+        matches!(self.0, IpCidrInner::V4 { .. })
+    }
+
+    /// Returns `true` if this is an IPv6 CIDR.
+    #[must_use]
+    pub const fn is_v6(&self) -> bool {
+        matches!(self.0, IpCidrInner::V6 { .. })
     }
 
     /// Returns `true` if `ip` (after canonicalizing IPv4-mapped IPv6) falls within this CIDR.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         let canon = canonicalize_ip(ip);
-        match (*self, canon) {
+        match (self.0, canon) {
             (
-                Self::V4 {
+                IpCidrInner::V4 {
                     network,
                     prefix_len,
                 },
                 IpAddr::V4(v4),
             ) => {
+                if prefix_len > 32 {
+                    return false;
+                }
                 if prefix_len == 0 {
                     true
                 } else {
@@ -86,12 +115,15 @@ impl IpCidr {
                 }
             }
             (
-                Self::V6 {
+                IpCidrInner::V6 {
                     network,
                     prefix_len,
                 },
                 IpAddr::V6(v6),
             ) => {
+                if prefix_len > 128 {
+                    return false;
+                }
                 if prefix_len == 0 {
                     true
                 } else {
@@ -101,6 +133,54 @@ impl IpCidr {
             }
             _ => false,
         }
+    }
+}
+
+impl fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network_ip(), self.prefix_len())
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = SsrfError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (ip_str, prefix_str) = s
+            .split_once('/')
+            .ok_or(SsrfError::InvalidCidr("expected '<ip>/<prefix>' format"))?;
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SsrfError::InvalidCidr("prefix length must be ASCII digits"));
+        }
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| SsrfError::InvalidCidr("prefix length out of range"))?;
+        let ip: IpAddr = ip_str
+            .parse()
+            .map_err(|_| SsrfError::InvalidCidr("invalid IP address in CIDR"))?;
+        match ip {
+            IpAddr::V4(v4) => Self::v4(v4, prefix_len),
+            IpAddr::V6(v6) => Self::v6(v6, prefix_len),
+        }
+    }
+}
+
+impl Serialize for IpCidr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpCidr {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -117,6 +197,7 @@ pub enum SsrfError {
 
 /// Ratified Decision D-01 SSRF policy controlling DNS-resolved and literal upstream targets.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SsrfPolicy {
     pub self_listeners: Vec<SocketAddr>,
     pub local_interface_ips: Vec<IpAddr>,
@@ -353,9 +434,36 @@ mod tests {
 
         let mapped_cidr =
             IpCidr::v6("::ffff:10.10.0.0".parse().unwrap(), 112).expect("mapped cidr");
-        assert!(matches!(mapped_cidr, IpCidr::V4 { prefix_len: 16, .. }));
+        assert!(mapped_cidr.is_v4());
+        assert_eq!(mapped_cidr.prefix_len(), 16);
+        assert_eq!(mapped_cidr.to_string(), "10.10.0.0/16");
         assert!(mapped_cidr.contains(ip("10.10.1.5")));
         assert!(mapped_cidr.contains(ip("::ffff:10.10.1.5")));
+    }
+
+    #[test]
+    fn ip_cidr_serde_validates_masks_normalizes_and_rejects_invalid() {
+        let masked: IpCidr = serde_json::from_str("\"10.1.2.3/8\"").expect("valid v4 cidr");
+        assert_eq!(masked.to_string(), "10.0.0.0/8");
+        assert_eq!(serde_json::to_string(&masked).unwrap(), "\"10.0.0.0/8\"");
+
+        let mapped: IpCidr =
+            serde_json::from_str("\"::ffff:10.10.1.2/112\"").expect("valid mapped cidr");
+        assert_eq!(mapped.to_string(), "10.10.0.0/16");
+
+        for bad in [
+            "\"10.0.0.0/33\"",
+            "\"::1/129\"",
+            "\"10.0.0.0\"",
+            "\"10.0.0.0/-1\"",
+            "\"not-an-ip/24\"",
+            "{\"V4\":{\"network\":0,\"prefix_len\":99}}",
+        ] {
+            assert!(
+                serde_json::from_str::<IpCidr>(bad).is_err(),
+                "invalid IpCidr JSON {bad} must fail deserialization"
+            );
+        }
     }
 
     #[test]
@@ -438,5 +546,11 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ssrf_policy_rejects_unknown_fields() {
+        let json = r#"{"self_listeners":[],"local_interface_ips":[],"allow_private_dns_targets":false,"bootstrap_allowed_private_dns_cidrs":[],"bootstrap_allowed_link_local_cidrs":[],"bootstrap_allowed_loopback_cidrs":[],"allow_dynamic_loopback_upstreams":false,"allowed_dynamic_private_cidrs":[],"unexpected_field":true}"#;
+        assert!(serde_json::from_str::<SsrfPolicy>(json).is_err());
     }
 }

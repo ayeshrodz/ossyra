@@ -42,8 +42,8 @@ impl NormalizedPath {
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            if b <= 0x1F || b == 0x7F {
-                return Err(PathError("control character in path"));
+            if b <= 0x20 || b == 0x7F {
+                return Err(PathError("control character or space in path"));
             }
             if b == b'\\' {
                 return Err(PathError("backslash forbidden in path"));
@@ -86,6 +86,11 @@ impl NormalizedPath {
                     return Err(PathError("dot-segment escapes root"));
                 }
                 continue;
+            }
+            if allow_encoded_slash && contains_encoded_slash_dot_segment(seg) {
+                return Err(PathError(
+                    "dot-segment adjacent to percent-encoded slash (%2f) forbidden",
+                ));
             }
             stack.push(seg);
         }
@@ -130,6 +135,16 @@ fn is_dotdot_segment(seg: &str) -> bool {
         || seg.eq_ignore_ascii_case("%2e.")
         || seg.eq_ignore_ascii_case(".%2e")
         || seg.eq_ignore_ascii_case("%2e%2e")
+}
+
+fn contains_encoded_slash_dot_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if !lower.contains("%2f") {
+        return false;
+    }
+    lower
+        .split("%2f")
+        .any(|sub| is_dot_segment(sub) || is_dotdot_segment(sub))
 }
 
 impl fmt::Display for NormalizedPath {
@@ -191,6 +206,7 @@ mod tests {
             "/../etc/passwd",
             "/a/../../etc/passwd",
             "/a\\b",
+            "/a b",
             "/a%00b",
             "/a\x00b",
             "/a\r\nb",
@@ -216,6 +232,9 @@ mod tests {
 
         for bad in [
             "/../escape",
+            "/public/%2e%2e%2fadmin",
+            "/..%2fetc%2fpasswd",
+            "/a b",
             "/items/foo%5cbar",
             "/items/foo%00bar",
             "/items/foo\\bar",

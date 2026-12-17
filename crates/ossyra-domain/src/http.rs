@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// Error returned when validating HTTP domain value primitives fails.
@@ -79,7 +79,7 @@ impl<'de> Deserialize<'de> for ValidatedHttpToken {
 }
 
 /// Validated HTTP request method (rejecting `CONNECT` and `TRACE` by default).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum HttpMethod {
     Get,
     Post,
@@ -139,6 +139,15 @@ impl FromStr for HttpMethod {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
+    }
+}
+
+impl Serialize for HttpMethod {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -281,6 +290,25 @@ mod tests {
                 "method '{bad}' must be rejected"
             );
         }
+
+        // Serde string round-trip for standard + Custom methods, and rejection for CONNECT/TRACE.
+        let get_json = serde_json::to_string(&HttpMethod::Get).unwrap();
+        assert_eq!(get_json, "\"GET\"");
+        assert_eq!(
+            serde_json::from_str::<HttpMethod>(&get_json).unwrap(),
+            HttpMethod::Get
+        );
+
+        let custom = HttpMethod::parse("propfind").unwrap();
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(custom_json, "\"PROPFIND\"");
+        assert_eq!(
+            serde_json::from_str::<HttpMethod>(&custom_json).unwrap(),
+            custom
+        );
+
+        assert!(serde_json::from_str::<HttpMethod>("\"CONNECT\"").is_err());
+        assert!(serde_json::from_str::<HttpMethod>("\"TRACE\"").is_err());
     }
 
     #[test]

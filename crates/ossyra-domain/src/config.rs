@@ -1,6 +1,8 @@
 //! Pure domain configuration entities, audit record, telemetry summary, and TLS reload seam.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
@@ -10,20 +12,22 @@ use crate::http::{HostPattern, HttpMethod};
 use crate::ids::{ApplicationId, AuditRecordId, ListenerId, RouteId, TrustedProxyId, UpstreamId};
 use crate::path::NormalizedPath;
 use crate::provenance::{ActorRef, ConfigOrigin, Provenance, Sha256Digest, Timestamp};
-use crate::secret::{SecretBytes, SecretRef};
+use crate::secret::SecretRef;
 use crate::ssrf::IpCidr;
 
 /// External intelligence egress posture (Decision D-09: disabled by default).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IntelligenceEgressMode {
     #[default]
     Disabled,
     LocalOnly,
-    ExternalOptIn,
+    RemoteAllowed,
 }
 
 /// Restart-required bootstrap configuration (Domain 1).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootstrapConfig {
     pub intelligence_egress: IntelligenceEgressMode,
     pub max_listener_header_bytes_ceiling: usize,
@@ -56,6 +60,7 @@ pub enum ListenerProtocols {
 
 /// Restart-required listener socket configuration (Domain 1).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerBootstrapConfig {
     pub id: ListenerId,
     pub name: String,
@@ -65,6 +70,7 @@ pub struct ListenerBootstrapConfig {
 
 /// Hot-reloadable TLS termination settings for a listener.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerTlsConfig {
     pub cert_ref: SecretRef,
     pub key_ref: SecretRef,
@@ -73,6 +79,7 @@ pub struct ListenerTlsConfig {
 
 /// Bounded request/connection limits for a listener.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerLimits {
     pub max_header_count: usize,
     pub max_single_header_bytes: usize,
@@ -93,6 +100,7 @@ impl Default for ListenerLimits {
 
 /// Listener timeout bounds in milliseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerTimeouts {
     pub tls_handshake_ms: u64,
     pub header_read_ms: u64,
@@ -121,6 +129,7 @@ pub enum ForwardedHeaderStrategy {
 
 /// Forwarded-header trust and stripping policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardedHeaderPolicy {
     pub header_strategy: ForwardedHeaderStrategy,
     pub max_hops: u8,
@@ -141,6 +150,7 @@ impl Default for ForwardedHeaderPolicy {
 
 /// Hot-reloadable listener runtime policy (Domain 2 static-only; `DynamicApi` forbidden).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerRuntimePolicy {
     pub listener_id: ListenerId,
     pub tls: Option<ListenerTlsConfig>,
@@ -152,6 +162,7 @@ pub struct ListenerRuntimePolicy {
 
 /// Complete listener configuration combining bootstrap and runtime policy.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
     pub bootstrap: ListenerBootstrapConfig,
     pub runtime: ListenerRuntimePolicy,
@@ -159,6 +170,7 @@ pub struct ListenerConfig {
 
 /// Named trusted downstream proxy CIDR group (Domain 2 static-only).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustedProxy {
     pub id: TrustedProxyId,
     pub name: String,
@@ -168,6 +180,7 @@ pub struct TrustedProxy {
 
 /// Registered or discovered backend application protected by Ossyra.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Application {
     pub id: ApplicationId,
     pub slug: String,
@@ -191,12 +204,14 @@ pub enum PathMatcher {
 
 /// Validated path rewrite applied after policy evaluation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathRewrite {
     pub replace_prefix: NormalizedPath,
 }
 
 /// Per-route header mutation policy.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeaderPolicy {
     pub add_request_headers: BTreeMap<String, String>,
     pub remove_request_headers: Vec<String>,
@@ -206,6 +221,7 @@ pub struct HeaderPolicy {
 
 /// Per-route retry policy (non-idempotent retries disabled by default).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryPolicy {
     pub max_retries: u8,
     pub allow_non_idempotent: bool,
@@ -223,6 +239,7 @@ pub enum ResourceSensitivity {
 
 /// Deterministic ingress route binding host/path/methods to an allowlisted [`Upstream`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Route {
     pub id: RouteId,
     pub application_id: ApplicationId,
@@ -258,6 +275,7 @@ pub enum UpstreamHost {
 
 /// Single target endpoint in an [`Upstream`] pool.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamTarget {
     pub host: UpstreamHost,
     pub port: u16,
@@ -277,6 +295,7 @@ pub enum LoadBalancingStrategy {
 
 /// Active/passive upstream health-check configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     pub interval_ms: u64,
     pub timeout_ms: u64,
@@ -297,6 +316,7 @@ impl Default for HealthCheckConfig {
 
 /// Upstream circuit-breaker thresholds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     pub consecutive_failures: u32,
     pub open_duration_ms: u64,
@@ -313,6 +333,7 @@ impl Default for CircuitBreakerConfig {
 
 /// Layered upstream timeouts in milliseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamTimeouts {
     pub connect_ms: u64,
     pub tls_handshake_ms: u64,
@@ -337,6 +358,7 @@ impl Default for UpstreamTimeouts {
 
 /// Bounded upstream response limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamResponseLimits {
     pub max_response_header_bytes: usize,
     pub max_response_header_count: usize,
@@ -355,6 +377,7 @@ impl Default for UpstreamResponseLimits {
 
 /// Upstream connection-pool capacity bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionPoolLimits {
     pub max_idle_per_host: usize,
     pub max_in_flight: usize,
@@ -371,6 +394,7 @@ impl Default for ConnectionPoolLimits {
 
 /// Upstream TLS client verification configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamTlsConfig {
     pub verify_server_cert: bool,
     pub ca_bundle_ref: Option<SecretRef>,
@@ -387,6 +411,7 @@ impl Default for UpstreamTlsConfig {
 
 /// Allowlisted backend upstream definition.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Upstream {
     pub id: UpstreamId,
     pub name: String,
@@ -405,6 +430,7 @@ pub struct Upstream {
 
 /// Pool identity keying runtime connection pools to `(UpstreamId, config_digest)`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamPool {
     pub upstream_id: UpstreamId,
     pub config_digest: Sha256Digest,
@@ -412,6 +438,7 @@ pub struct UpstreamPool {
 
 /// Point-in-time upstream health summary.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamHealthSnapshot {
     pub upstream_id: UpstreamId,
     pub healthy_targets: usize,
@@ -422,6 +449,7 @@ pub struct UpstreamHealthSnapshot {
 
 /// Bounded drop counter summary for non-blocking data-plane telemetry rings.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryDropSummary {
     pub dropped_events: u64,
     pub dropped_observations: u64,
@@ -429,6 +457,7 @@ pub struct TelemetryDropSummary {
 
 /// Hash-chained immutable audit record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditRecord {
     pub id: AuditRecordId,
     pub actor: ActorRef,
@@ -440,12 +469,29 @@ pub struct AuditRecord {
     pub created_at: Timestamp,
 }
 
-/// Pre-loaded TLS certificate chain + private key material staged for atomic swap.
-#[derive(Clone, Debug)]
-pub struct StagedTlsBundle {
-    pub listener_id: ListenerId,
-    pub cert_chain_pem: Vec<u8>,
-    pub private_key_pem: SecretBytes,
+/// Opaque RAII handle wrapping a pre-validated TLS bundle staged for atomic commit.
+///
+/// Dropping without calling [`TlsReloader::commit`] cleanly discards the staged bundle
+/// without affecting live listeners.
+pub struct StagedTlsBundle(Box<dyn Any + Send>);
+
+impl StagedTlsBundle {
+    /// Wraps an implementation-defined validated TLS bundle.
+    #[must_use]
+    pub fn new<T: Any + Send + 'static>(bundle: T) -> Self {
+        Self(Box::new(bundle))
+    }
+
+    /// Downcasts and consumes the opaque bundle inside the implementing [`TlsReloader`].
+    pub fn downcast<T: Any + Send + 'static>(self) -> Result<Box<T>, Self> {
+        self.0.downcast::<T>().map_err(Self)
+    }
+}
+
+impl fmt::Debug for StagedTlsBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StagedTlsBundle([OPAQUE])")
+    }
 }
 
 /// Error returned by [`TlsReloader`].
@@ -453,9 +499,18 @@ pub struct StagedTlsBundle {
 #[error("TLS reload failed: {0}")]
 pub struct TlsReloadError(pub String);
 
-/// Control-plane to data-plane seam for atomic TLS certificate rotation.
+/// Two-phase control-plane to data-plane seam for atomic TLS certificate rotation.
 pub trait TlsReloader: Send + Sync {
-    fn stage_and_swap(&self, bundle: StagedTlsBundle) -> Result<(), TlsReloadError>;
+    /// Loads and validates certificate/key material without mutating live listeners.
+    fn stage_and_validate(
+        &self,
+        listener_id: ListenerId,
+        cert_ref: &SecretRef,
+        key_ref: &SecretRef,
+    ) -> Result<StagedTlsBundle, TlsReloadError>;
+
+    /// Atomically commits a previously staged bundle (infallible swap).
+    fn commit(&self, staged: StagedTlsBundle);
 }
 
 #[cfg(test)]
@@ -470,8 +525,18 @@ mod tests {
             IntelligenceEgressMode::Disabled
         );
         assert!(!bootstrap.allow_private_dns_targets_ceiling);
+        assert_eq!(
+            serde_json::to_string(&IntelligenceEgressMode::RemoteAllowed).unwrap(),
+            "\"remote_allowed\""
+        );
 
         let fwd = ForwardedHeaderPolicy::default();
         assert!(fwd.strip_untrusted_forwarded_headers);
+    }
+
+    #[test]
+    fn config_structs_reject_unknown_fields() {
+        let bad = r#"{"intelligence_egress":"disabled","max_listener_header_bytes_ceiling":32768,"max_listener_header_count_ceiling":64,"allow_private_dns_targets_ceiling":false,"bootstrap_allowed_private_dns_cidrs":[],"bootstrap_allowed_link_local_cidrs":[],"bogus":1}"#;
+        assert!(serde_json::from_str::<BootstrapConfig>(bad).is_err());
     }
 }

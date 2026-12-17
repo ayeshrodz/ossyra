@@ -172,13 +172,13 @@ impl fmt::Debug for SecretBytes {
     }
 }
 
-/// Synchronous, object-safe scoped secret reader seam.
+/// Synchronous, object-safe scoped secret reader seam bound to a single [`SecretScope`].
 pub trait SecretReader: Send + Sync {
-    fn read_secret(
-        &self,
-        secret_ref: &SecretRef,
-        scope: SecretScope,
-    ) -> Result<SecretBytes, SecretError>;
+    /// Returns the single scope this reader is authorized to access.
+    fn allowed_scope(&self) -> SecretScope;
+
+    /// Reads the secret referenced by `secret_ref` under this reader's bound scope.
+    fn read_secret(&self, secret_ref: &SecretRef) -> Result<SecretBytes, SecretError>;
 }
 
 /// Synchronous, object-safe scoped secret writer seam.
@@ -189,6 +189,8 @@ pub trait SecretWriter: Send + Sync {
         scope: SecretScope,
         value: &SecretBytes,
     ) -> Result<(), SecretError>;
+
+    fn delete_secret(&self, secret_ref: &SecretRef, scope: SecretScope) -> Result<(), SecretError>;
 }
 
 #[cfg(test)]
