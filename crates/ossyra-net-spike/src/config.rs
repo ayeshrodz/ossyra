@@ -78,6 +78,11 @@ pub struct ProxyConfig {
     pub h1_head_read_timeout: Duration,
     pub h2_max_concurrent_streams: u32,
     pub require_sni: bool,
+    pub connect_timeout: Duration,
+    pub upstream_tls_handshake_timeout: Duration,
+    pub upstream_response_header_timeout: Duration,
+    pub body_idle_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
 }
 
 impl ProxyConfig {
@@ -92,6 +97,11 @@ impl ProxyConfig {
             h1_head_read_timeout: Duration::from_secs(5),
             h2_max_concurrent_streams: 128,
             require_sni: true,
+            connect_timeout: Duration::from_secs(5),
+            upstream_tls_handshake_timeout: Duration::from_secs(5),
+            upstream_response_header_timeout: Duration::from_secs(30),
+            body_idle_timeout: Duration::from_secs(30),
+            shutdown_drain_timeout: Duration::from_secs(10),
         }
     }
 }

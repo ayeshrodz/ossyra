@@ -15,6 +15,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::time::{Instant, Sleep};
@@ -29,12 +30,26 @@ use crate::http_hygiene::{
     validate_and_sanitize_request, validate_raw_h1_head, validate_raw_h1_trailers,
 };
 use crate::tls::{ConnectionContext, canonicalize_hostname, validate_sni_host_match};
-use crate::transport::{BoxBody, HyperUpstreamTransport, UpstreamTransport};
+use crate::transport::{
+    BoxBody, HyperUpstreamTransport, IdleTimeoutBody, TransportError, UpstreamTimeouts,
+    UpstreamTransport,
+};
+
+/// Result of [`SpikeProxyHandle::shutdown_graceful`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownOutcome {
+    /// All in-flight connections drained cleanly before the deadline.
+    DrainedCleanly,
+    /// Drain deadline expired before all in-flight connections completed.
+    DrainDeadlineExceeded,
+}
 
 /// Running spike proxy handle bound to a loopback ephemeral port.
 pub struct SpikeProxyHandle {
     addr: SocketAddr,
-    cancel: CancellationToken,
+    accept_cancel: CancellationToken,
+    force_cancel: CancellationToken,
+    graceful_rx: Option<tokio::sync::oneshot::Receiver<GracefulShutdown>>,
     tracker: TaskTracker,
 }
 
@@ -45,17 +60,46 @@ impl SpikeProxyHandle {
         self.addr
     }
 
-    /// Gracefully stops accepting new connections and awaits active tasks.
-    pub async fn shutdown(self) {
-        self.cancel.cancel();
+    /// Stops accepting new connections and immediately cancels active tasks.
+    pub async fn shutdown(mut self) {
+        self.accept_cancel.cancel();
+        self.force_cancel.cancel();
+        let _ = self.graceful_rx.take();
         self.tracker.close();
         self.tracker.wait().await;
+    }
+
+    /// Stops accepting new connections and waits up to `drain_timeout` for in-flight
+    /// requests to complete cleanly before force-cancelling remaining tasks.
+    pub async fn shutdown_graceful(mut self, drain_timeout: Duration) -> ShutdownOutcome {
+        self.accept_cancel.cancel();
+        let outcome = if let Some(rx) = self.graceful_rx.take() {
+            match tokio::time::timeout(drain_timeout, async move {
+                if let Ok(graceful) = rx.await {
+                    graceful.shutdown().await;
+                }
+            })
+            .await
+            {
+                Ok(()) => ShutdownOutcome::DrainedCleanly,
+                Err(_) => {
+                    self.force_cancel.cancel();
+                    ShutdownOutcome::DrainDeadlineExceeded
+                }
+            }
+        } else {
+            ShutdownOutcome::DrainedCleanly
+        };
+        self.tracker.close();
+        self.tracker.wait().await;
+        outcome
     }
 }
 
 impl Drop for SpikeProxyHandle {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.accept_cancel.cancel();
+        self.force_cancel.cancel();
     }
 }
 
@@ -65,7 +109,16 @@ pub struct SpikeProxy;
 impl SpikeProxy {
     /// Starts the proxy on `127.0.0.1:0` with the default [`HyperUpstreamTransport`].
     pub async fn start(config: ProxyConfig) -> std::io::Result<SpikeProxyHandle> {
-        let transport = Arc::new(HyperUpstreamTransport::new(config.upstream.clone()));
+        let timeouts = UpstreamTimeouts {
+            connect: config.connect_timeout,
+            tls_handshake: config.upstream_tls_handshake_timeout,
+            response_header: config.upstream_response_header_timeout,
+            body_idle: config.body_idle_timeout,
+        };
+        let transport = Arc::new(HyperUpstreamTransport::new_with_timeouts(
+            config.upstream.clone(),
+            timeouts,
+        ));
         Self::start_with_transport(config, transport).await
     }
 
@@ -78,28 +131,35 @@ impl SpikeProxy {
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
         let addr = listener.local_addr()?;
 
-        let cancel = CancellationToken::new();
+        let accept_cancel = CancellationToken::new();
+        let force_cancel = CancellationToken::new();
+        let graceful = GracefulShutdown::new();
+        let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel();
         let tracker = TaskTracker::new();
-        let accept_cancel = cancel.clone();
+        let loop_accept_cancel = accept_cancel.clone();
+        let loop_force_cancel = force_cancel.clone();
         let accept_tracker = tracker.clone();
 
         tracker.spawn(async move {
             loop {
                 tokio::select! {
-                    () = accept_cancel.cancelled() => break,
+                    () = loop_accept_cancel.cancelled() => break,
                     res = listener.accept() => {
                         let Ok((stream, peer)) = res else {
                             break;
                         };
+                        let _ = stream.set_nodelay(true);
                         let mode = config.listener.clone();
                         let limits = config.header_limits;
                         let tls_timeout = config.tls_handshake_timeout;
                         let head_timeout = config.h1_head_read_timeout;
+                        let body_idle_timeout = config.body_idle_timeout;
                         let h2_max_streams = config.h2_max_concurrent_streams;
                         let require_sni = config.require_sni;
                         let is_tls = mode.is_tls();
                         let conn_transport = Arc::clone(&transport);
-                        let conn_cancel = accept_cancel.clone();
+                        let conn_cancel = loop_force_cancel.clone();
+                        let conn_watcher = graceful.watcher();
                         accept_tracker.spawn(async move {
                             match mode {
                                 ListenerMode::PlaintextHttp1 => {
@@ -112,11 +172,13 @@ impl SpikeProxy {
                                         stream,
                                         limits,
                                         head_timeout,
+                                        body_idle_timeout,
                                         is_tls,
                                         require_sni,
                                         conn_ctx,
                                         conn_transport,
                                         conn_cancel,
+                                        conn_watcher,
                                     )
                                     .await;
                                 }
@@ -153,6 +215,7 @@ impl SpikeProxy {
                                                         require_sni,
                                                         ctx,
                                                         limits,
+                                                        body_idle_timeout,
                                                         t,
                                                         None,
                                                     )
@@ -168,8 +231,9 @@ impl SpikeProxy {
                                                 .unwrap_or(u32::MAX),
                                         );
                                         let conn = h2_builder.serve_connection(io, svc);
+                                        let watched = conn_watcher.watch(conn);
                                         tokio::select! {
-                                            _ = conn => {}
+                                            _ = watched => {}
                                             () = conn_cancel.cancelled() => {}
                                         }
                                     } else {
@@ -177,11 +241,13 @@ impl SpikeProxy {
                                             tls_stream,
                                             limits,
                                             head_timeout,
+                                            body_idle_timeout,
                                             is_tls,
                                             require_sni,
                                             conn_ctx,
                                             conn_transport,
                                             conn_cancel,
+                                            conn_watcher,
                                         )
                                         .await;
                                     }
@@ -191,22 +257,27 @@ impl SpikeProxy {
                     }
                 }
             }
+            let _ = graceful_tx.send(graceful);
         });
 
         Ok(SpikeProxyHandle {
             addr,
-            cancel,
+            accept_cancel,
+            force_cancel,
+            graceful_rx: Some(graceful_rx),
             tracker,
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request<T: UpstreamTransport>(
     mut req: Request<Incoming>,
     is_tls: bool,
     require_sni: bool,
     conn_ctx: ConnectionContext,
     limits: HeaderLimits,
+    body_idle_timeout: Duration,
     transport: Arc<T>,
     h1_rejected: Option<Arc<Mutex<Option<StatusCode>>>>,
 ) -> Response<BoxBody> {
@@ -229,7 +300,8 @@ async fn handle_request<T: UpstreamTransport>(
         }
     }
 
-    let boxed_req = req.map(BodyExt::boxed_unsync);
+    // Bound stalled/Slow-POST downstream request bodies with `body_idle_timeout`.
+    let boxed_req = req.map(|b| IdleTimeoutBody::new(b, body_idle_timeout).boxed_unsync());
     match transport.send(boxed_req).await {
         Ok(mut resp) => {
             if let Some(ref rej) = h1_rejected
@@ -246,8 +318,12 @@ async fn handle_request<T: UpstreamTransport>(
             {
                 return reject_response(client_status, downstream_version);
             }
-            warn!(error = %err, "upstream request failed");
-            reject_response(StatusCode::BAD_GATEWAY, downstream_version)
+            let status = match err {
+                TransportError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            warn!(error = %err, status = status.as_u16(), "upstream request failed");
+            reject_response(status, downstream_version)
         }
     }
 }
@@ -271,11 +347,13 @@ async fn serve_strict_h1<IO, T>(
     stream: IO,
     limits: HeaderLimits,
     head_timeout: Duration,
+    body_idle_timeout: Duration,
     is_tls: bool,
     require_sni: bool,
     conn_ctx: ConnectionContext,
     transport: Arc<T>,
     cancel: CancellationToken,
+    watcher: Watcher,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: UpstreamTransport,
@@ -300,7 +378,17 @@ async fn serve_strict_h1<IO, T>(
         let ctx = conn_ctx.clone();
         async move {
             Ok::<_, Infallible>(
-                handle_request(req, is_tls, require_sni, ctx, limits, t, Some(r)).await,
+                handle_request(
+                    req,
+                    is_tls,
+                    require_sni,
+                    ctx,
+                    limits,
+                    body_idle_timeout,
+                    t,
+                    Some(r),
+                )
+                .await,
             )
         }
     });
@@ -314,8 +402,9 @@ async fn serve_strict_h1<IO, T>(
     builder.max_buf_size(max_buf);
 
     let conn = builder.serve_connection(io, svc);
+    let watched = watcher.watch(conn);
     tokio::select! {
-        _ = conn => {}
+        _ = watched => {}
         () = cancel.cancelled() => return,
     }
 
