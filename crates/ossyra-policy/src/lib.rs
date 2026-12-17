@@ -3,6 +3,8 @@
 //!
 //! This crate intentionally has zero HTTP framework, TLS, async runtime, or database dependencies.
 
+#![forbid(unsafe_code)]
+
 pub mod evaluator;
 pub mod lifecycle;
 pub mod provenance;

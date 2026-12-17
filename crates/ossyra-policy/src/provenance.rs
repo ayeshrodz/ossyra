@@ -57,12 +57,9 @@ pub(crate) fn validate_approval_record(
     }
     if require_human {
         let kind_lower = record.approved_by.kind.trim().to_ascii_lowercase();
-        if matches!(
-            kind_lower.as_str(),
-            "system" | "automation" | "intelligence" | "inferred" | "bot" | "adapter"
-        ) {
+        if !matches!(kind_lower.as_str(), "operator" | "human" | "admin") {
             return Err(ProvenanceError::InvalidApprovalRecord(
-                "Inferred/Imported policies require human operator approval",
+                "Inferred/Imported policies require human operator approval (kind must be 'operator', 'human', or 'admin')",
             ));
         }
     }

@@ -984,3 +984,304 @@ fn canary_publishes_never_evict_verified_lkg_snapshots() {
     assert_eq!(rolled.metadata.snapshot_id, s1_id);
     assert_eq!(rolled.metadata.generation, 7);
 }
+
+#[test]
+fn header_equals_contradictory_policies_at_equal_priority_conflict() {
+    let route_id = RouteId::new();
+    let (_, v_allow) = make_policy(
+        PolicyScope::Route(route_id),
+        50,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Allow),
+        vec![PolicyCondition::HeaderEquals {
+            name: "x-role".to_owned(),
+            value: "viewer".to_owned(),
+        }],
+        None,
+    );
+    let (_, v_deny) = make_policy(
+        PolicyScope::Route(route_id),
+        50,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "blocked-role".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![PolicyCondition::HeaderEquals {
+            name: "x-role".to_owned(),
+            value: "banned".to_owned(),
+        }],
+        None,
+    );
+
+    // Repeated HTTP headers can carry both x-role: viewer and x-role: banned on the same request.
+    assert!(
+        detect_same_scope_conflicts(&[
+            (PolicyScope::Route(route_id), &v_allow),
+            (PolicyScope::Route(route_id), &v_deny),
+        ])
+        .is_err(),
+        "contradictory equal-priority HeaderEquals policies must fail with PolicyConflictError"
+    );
+}
+
+#[test]
+fn router_canonicalizes_non_root_prefix_trailing_slash_for_duplicates_and_methods() {
+    let up = make_upstream("api");
+    let up_set = BTreeSet::from([up.id]);
+    let app = make_app("api", &["api.example.com"], Some(up.id));
+
+    // Duplicate detection: Prefix("/api") and Prefix("/api/") with same host & method MUST conflict.
+    let r_no_slash = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/api").unwrap()),
+        &[HttpMethod::Get],
+    );
+    let r_with_slash = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/api/").unwrap()),
+        &[HttpMethod::Get],
+    );
+    assert!(
+        CompiledRouter::compile(
+            std::slice::from_ref(&app),
+            &[r_no_slash.clone(), r_with_slash],
+            &up_set
+        )
+        .is_err(),
+        "Prefix('/api') and Prefix('/api/') on same host & method must be rejected as DuplicateRoute"
+    );
+
+    // Distinct methods on Prefix("/api") (GET) and Prefix("/api/") (POST) must NOT cause false 405
+    // when matching GET /api/items (both share the same canonical prefix length).
+    let r_post_slash = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/api/").unwrap()),
+        &[HttpMethod::Post],
+    );
+    let router =
+        CompiledRouter::compile(&[app], &[r_no_slash.clone(), r_post_slash.clone()], &up_set)
+            .expect("distinct methods on /api and /api/ should compile");
+
+    let get_hit = router.match_request(
+        "api.example.com",
+        &NormalizedPath::parse("/api/items").unwrap(),
+        &HttpMethod::Get,
+    );
+    assert!(
+        matches!(get_hit, RouteLookupResult::Matched(m) if m.route_id == r_no_slash.id),
+        "GET /api/items must match GET /api route instead of returning false 405"
+    );
+
+    let post_hit = router.match_request(
+        "api.example.com",
+        &NormalizedPath::parse("/api/items").unwrap(),
+        &HttpMethod::Post,
+    );
+    assert!(matches!(post_hit, RouteLookupResult::Matched(m) if m.route_id == r_post_slash.id));
+}
+
+#[test]
+fn snapshot_digest_includes_listeners_and_trusted_proxies_and_rejects_canary_in_non_canary() {
+    let up = make_upstream("svc");
+    let listener_id = ListenerId::new();
+    let proxy_id = TrustedProxyId::new();
+    let listener = ListenerRuntimePolicy {
+        listener_id,
+        tls: None,
+        limits: ListenerLimits::default(),
+        timeouts: ListenerTimeouts::default(),
+        forwarded_header_policy: ForwardedHeaderPolicy::default(),
+        trusted_proxy_ids: vec![proxy_id],
+    };
+    let proxy_a = TrustedProxy {
+        id: proxy_id,
+        name: "edge".to_owned(),
+        cidrs: vec![IpCidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap()],
+        source_path: "ossyra.toml".to_owned(),
+    };
+    let proxy_b = TrustedProxy {
+        id: proxy_id,
+        name: "edge".to_owned(),
+        cidrs: vec![IpCidr::v4(Ipv4Addr::new(172, 16, 0, 0), 12).unwrap()],
+        source_path: "ossyra.toml".to_owned(),
+    };
+
+    let snap_a = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            listeners: vec![listener.clone()],
+            trusted_proxies: vec![proxy_a],
+            upstreams: vec![up.clone()],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let snap_b = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            listeners: vec![listener],
+            trusted_proxies: vec![proxy_b],
+            upstreams: vec![up.clone()],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    assert_ne!(
+        snap_a.metadata.digest, snap_b.metadata.digest,
+        "snapshot digest must reflect changes to listeners and trusted_proxies"
+    );
+
+    // Reject PolicyLifecycleState::Canary version when input.is_canary == false.
+    let (canary_pol, canary_ver) = make_policy(
+        PolicyScope::Global,
+        10,
+        PolicyLifecycleState::Canary,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Allow),
+        vec![],
+        None,
+    );
+    assert!(
+        SnapshotCompiler::compile(
+            SnapshotCompileInput {
+                upstreams: vec![up],
+                policies: vec![(canary_pol, canary_ver)],
+                is_canary: false,
+                ..Default::default()
+            },
+            1,
+            ts(100),
+        )
+        .is_err(),
+        "non-canary snapshot must reject Canary policy versions"
+    );
+}
+
+#[test]
+fn snapshot_publisher_lkg_rollback_works_with_history_1_and_never_rolls_forward() {
+    let up = make_upstream("svc");
+    let s1 = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            upstreams: vec![up.clone()],
+            is_canary: false,
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let s1_id = s1.metadata.snapshot_id;
+
+    let s2 = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            upstreams: vec![up],
+            is_canary: false,
+            ..Default::default()
+        },
+        2,
+        ts(200),
+    )
+    .unwrap();
+
+    // With max_lkg_history = 1, publishing s2 must still allow rolling back to s1.
+    let publisher = SnapshotPublisher::new(s1, 1);
+    publisher.publish(s2);
+
+    let rolled = publisher
+        .rollback_to_latest_lkg()
+        .expect("max_lkg_history=1 must allow rolling back from s2 to s1");
+    assert_eq!(rolled.metadata.snapshot_id, s1_id);
+    assert_eq!(rolled.metadata.generation, 3);
+
+    // Calling rollback_to_latest_lkg() a second time MUST NOT roll forward back to failed s2.
+    assert!(matches!(
+        publisher.rollback_to_latest_lkg(),
+        Err(SnapshotRollbackError::NoLkgAvailable)
+    ));
+}
+
+#[test]
+fn provenance_allowlists_only_explicit_human_actor_kinds_for_inferred_and_imported() {
+    let up = make_upstream("svc");
+    for disallowed_kind in ["service", "agent", "ai", "automation", "system", "bot"] {
+        let approval = ApprovalRecord {
+            approved_by: ActorRef::new(disallowed_kind, "worker-1"),
+            approval_audit_id: AuditRecordId::new(),
+            approved_at: ts(105),
+            rationale: "attempting promotion".to_owned(),
+        };
+        let (pol, ver) = make_policy(
+            PolicyScope::Global,
+            10,
+            PolicyLifecycleState::Active,
+            Provenance::Inferred,
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "blocked".to_owned(),
+                pinned_emergency: false,
+            }),
+            vec![],
+            Some(approval),
+        );
+        assert!(
+            SnapshotCompiler::compile(
+                SnapshotCompileInput {
+                    upstreams: vec![up.clone()],
+                    policies: vec![(pol, ver)],
+                    ..Default::default()
+                },
+                1,
+                ts(200),
+            )
+            .is_err(),
+            "actor kind '{disallowed_kind}' must NOT be allowed to promote Inferred policies"
+        );
+    }
+
+    for allowed_kind in ["operator", "human", "admin"] {
+        let approval = ApprovalRecord {
+            approved_by: ActorRef::new(allowed_kind, "alice"),
+            approval_audit_id: AuditRecordId::new(),
+            approved_at: ts(105),
+            rationale: "human reviewed".to_owned(),
+        };
+        let (pol, ver) = make_policy(
+            PolicyScope::Global,
+            10,
+            PolicyLifecycleState::Active,
+            Provenance::Imported,
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "blocked".to_owned(),
+                pinned_emergency: false,
+            }),
+            vec![],
+            Some(approval),
+        );
+        assert!(
+            SnapshotCompiler::compile(
+                SnapshotCompileInput {
+                    upstreams: vec![up.clone()],
+                    policies: vec![(pol, ver)],
+                    ..Default::default()
+                },
+                1,
+                ts(200),
+            )
+            .is_ok(),
+            "actor kind '{allowed_kind}' must be allowed to promote Imported policies"
+        );
+    }
+}

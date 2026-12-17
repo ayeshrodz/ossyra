@@ -350,15 +350,8 @@ fn conditions_may_overlap(a: &[PolicyCondition], b: &[PolicyCondition]) -> bool 
         }
     }
 
-    // 4. Contradictory HeaderEquals on the same header name (case-insensitive).
-    for (na, va) in header_equals(&fa) {
-        for (nb, vb) in header_equals(&fb) {
-            if na.eq_ignore_ascii_case(nb) && va != vb {
-                return false;
-            }
-        }
-    }
-
+    // Note: HeaderEquals conditions are NOT treated as disjoint because HTTP requests may carry
+    // repeated headers matching two different values on the same request.
     true
 }
 
@@ -417,21 +410,19 @@ fn host_patterns<'a>(conds: &[&'a PolicyCondition]) -> Vec<&'a HostPattern> {
         .collect()
 }
 
-fn header_equals<'a>(conds: &[&'a PolicyCondition]) -> Vec<(&'a str, &'a str)> {
-    conds
-        .iter()
-        .filter_map(|c| match c {
-            PolicyCondition::HeaderEquals { name, value } => Some((name.as_str(), value.as_str())),
-            _ => None,
-        })
-        .collect()
+pub(crate) fn canonical_prefix(prefix: &str) -> &str {
+    if prefix == "/" {
+        "/"
+    } else {
+        prefix.trim_end_matches('/')
+    }
 }
 
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
+    let trimmed = canonical_prefix(prefix);
+    if trimmed == "/" {
         return path.starts_with('/');
     }
-    let trimmed = prefix.trim_end_matches('/');
     if !path.starts_with(trimmed) {
         return false;
     }

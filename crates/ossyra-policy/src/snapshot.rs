@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use ossyra_domain::{
-    Application, ApplicationId, HardEnforcementActionSpec, ListenerRuntimePolicy, PolicyActionSpec,
-    PolicyCondition, PolicyLifecycleState, PolicyScope, PolicyVersion, PolicyVersionId, Route,
-    RouteId, SecurityPolicy, SecurityPolicyId, Sha256Digest, SnapshotId, Timestamp, TrustedProxy,
-    Upstream, UpstreamId,
+    Application, ApplicationId, HardEnforcementActionSpec, ListenerId, ListenerRuntimePolicy,
+    PolicyActionSpec, PolicyCondition, PolicyLifecycleState, PolicyScope, PolicyVersion,
+    PolicyVersionId, Route, RouteId, SecurityPolicy, SecurityPolicyId, Sha256Digest, SnapshotId,
+    Timestamp, TrustedProxy, TrustedProxyId, Upstream, UpstreamId,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -101,6 +101,13 @@ pub enum SnapshotCompileError {
     DuplicateUpstream(UpstreamId),
     #[error("duplicate security policy id {0}")]
     DuplicatePolicy(SecurityPolicyId),
+    #[error(
+        "canary policy version {version_id} (policy {policy_id}) cannot be compiled into a non-canary snapshot"
+    )]
+    CanaryPolicyInNonCanarySnapshot {
+        policy_id: SecurityPolicyId,
+        version_id: PolicyVersionId,
+    },
     #[error("canonical snapshot serialization failed: {0}")]
     Serialization(String),
 }
@@ -108,6 +115,8 @@ pub enum SnapshotCompileError {
 #[derive(Serialize)]
 struct CanonicalDigestInput<'a> {
     is_canary: bool,
+    listeners: &'a BTreeMap<ListenerId, &'a ListenerRuntimePolicy>,
+    trusted_proxies: &'a BTreeMap<TrustedProxyId, &'a TrustedProxy>,
     upstreams: &'a BTreeMap<UpstreamId, Upstream>,
     applications: &'a BTreeMap<ApplicationId, &'a Application>,
     routes: &'a BTreeMap<RouteId, &'a Route>,
@@ -151,6 +160,12 @@ impl SnapshotCompiler {
             }
             if !seen_policies.insert(policy.id) {
                 return Err(SnapshotCompileError::DuplicatePolicy(policy.id));
+            }
+            if !input.is_canary && version.lifecycle_state == PolicyLifecycleState::Canary {
+                return Err(SnapshotCompileError::CanaryPolicyInNonCanarySnapshot {
+                    policy_id: policy.id,
+                    version_id: version.id,
+                });
             }
             validate_policy_for_scope(policy, version, &known_upstreams)?;
             conflict_inputs.push((policy.scope.clone(), version));
@@ -254,12 +269,18 @@ impl SnapshotCompiler {
             sort_scoped(bucket);
         }
 
+        let listener_map: BTreeMap<ListenerId, &ListenerRuntimePolicy> =
+            input.listeners.iter().map(|l| (l.listener_id, l)).collect();
+        let trusted_proxy_map: BTreeMap<TrustedProxyId, &TrustedProxy> =
+            input.trusted_proxies.iter().map(|p| (p.id, p)).collect();
         let app_map: BTreeMap<ApplicationId, &Application> =
             input.applications.iter().map(|a| (a.id, a)).collect();
         let route_map: BTreeMap<RouteId, &Route> = input.routes.iter().map(|r| (r.id, r)).collect();
 
         let digest_payload = serde_json::to_vec(&CanonicalDigestInput {
             is_canary: input.is_canary,
+            listeners: &listener_map,
+            trusted_proxies: &trusted_proxy_map,
             upstreams: &upstreams,
             applications: &app_map,
             routes: &route_map,
@@ -352,7 +373,8 @@ impl SnapshotReader {
 #[derive(Debug)]
 struct PublisherState {
     next_generation: u64,
-    /// Bounded ring buffer of verified non-canary LKG snapshots (never evicted by canaries).
+    /// Bounded ring buffer of *prior* verified non-canary LKG snapshots (oldest at front,
+    /// most-recent at back; never evicted by canaries and never contains rolled-back snapshots).
     lkg_ring: VecDeque<Arc<CompiledRuntimeSnapshot>>,
     /// Bounded set of recent canary snapshot IDs so rollback attempts return `CannotRollbackToCanary`.
     recent_canary_ids: VecDeque<SnapshotId>,
@@ -373,12 +395,10 @@ impl SnapshotPublisher {
         let cap = max_lkg_history.max(1);
         initial.metadata.generation = 1;
         let initial_arc = Arc::new(initial);
-        let mut lkg_ring = VecDeque::with_capacity(cap);
+        let lkg_ring = VecDeque::with_capacity(cap);
         let mut recent_canary_ids = VecDeque::with_capacity(cap);
         if initial_arc.metadata.is_canary {
             recent_canary_ids.push_back(initial_arc.metadata.snapshot_id);
-        } else {
-            lkg_ring.push_back(Arc::clone(&initial_arc));
         }
 
         Self {
@@ -403,6 +423,14 @@ impl SnapshotPublisher {
     /// Publishes a newly compiled snapshot with the next strictly monotonic generation.
     pub fn publish(&self, mut snapshot: CompiledRuntimeSnapshot) -> Arc<CompiledRuntimeSnapshot> {
         let mut guard = self.state.lock().expect("SnapshotPublisher mutex poisoned");
+        let prev_live = self.live.load_full();
+        if !prev_live.metadata.is_canary {
+            if guard.lkg_ring.len() >= guard.max_lkg_history {
+                guard.lkg_ring.pop_front();
+            }
+            guard.lkg_ring.push_back(prev_live);
+        }
+
         let gen_num = guard.next_generation;
         guard.next_generation = guard.next_generation.saturating_add(1);
         snapshot.metadata.generation = gen_num;
@@ -413,18 +441,13 @@ impl SnapshotPublisher {
                 guard.recent_canary_ids.pop_front();
             }
             guard.recent_canary_ids.push_back(arc.metadata.snapshot_id);
-        } else {
-            if guard.lkg_ring.len() >= guard.max_lkg_history {
-                guard.lkg_ring.pop_front();
-            }
-            guard.lkg_ring.push_back(Arc::clone(&arc));
         }
         self.live.store(Arc::clone(&arc));
         arc
     }
 
     /// Emergency rollback to a verified non-canary snapshot in the LKG ring, minting a new
-    /// strictly monotonic generation.
+    /// strictly monotonic generation and discarding newer failed snapshots from the rollback ring.
     pub fn emergency_rollback_to_snapshot(
         &self,
         target_snapshot_id: SnapshotId,
@@ -437,13 +460,16 @@ impl SnapshotPublisher {
             ));
         }
 
-        let target = guard
+        let pos = guard
             .lkg_ring
             .iter()
-            .rev()
-            .find(|s| s.metadata.snapshot_id == target_snapshot_id)
-            .cloned()
+            .rposition(|s| s.metadata.snapshot_id == target_snapshot_id)
             .ok_or(SnapshotRollbackError::SnapshotNotFound(target_snapshot_id))?;
+
+        let target = guard.lkg_ring[pos].clone();
+        // Truncate `target` and any newer snapshots after it so subsequent rollbacks only step
+        // further backward and never roll forward into discarded snapshots.
+        guard.lkg_ring.truncate(pos);
 
         let mut cloned = (*target).clone();
         let gen_num = guard.next_generation;
@@ -455,19 +481,15 @@ impl SnapshotPublisher {
         Ok(arc)
     }
 
-    /// Rolls back to the most recent verified non-canary snapshot distinct from the current live
-    /// snapshot, minting a new strictly monotonic generation.
+    /// Rolls back to the most recent prior verified non-canary snapshot, minting a new
+    /// strictly monotonic generation without rolling forward on repeated calls.
     pub fn rollback_to_latest_lkg(
         &self,
     ) -> Result<Arc<CompiledRuntimeSnapshot>, SnapshotRollbackError> {
         let mut guard = self.state.lock().expect("SnapshotPublisher mutex poisoned");
-        let current_id = self.live.load().metadata.snapshot_id;
         let target = guard
             .lkg_ring
-            .iter()
-            .rev()
-            .find(|s| s.metadata.snapshot_id != current_id)
-            .cloned()
+            .pop_back()
             .ok_or(SnapshotRollbackError::NoLkgAvailable)?;
 
         let mut cloned = (*target).clone();
@@ -480,7 +502,7 @@ impl SnapshotPublisher {
         Ok(arc)
     }
 
-    /// Returns the number of verified non-canary LKG snapshots currently retained in the bounded ring.
+    /// Returns the number of prior verified non-canary LKG snapshots currently retained in the ring.
     #[must_use]
     pub fn lkg_len(&self) -> usize {
         self.state

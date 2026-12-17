@@ -11,7 +11,7 @@ use ossyra_domain::{
 };
 use thiserror::Error;
 
-use crate::lifecycle::path_matches_prefix;
+use crate::lifecycle::{canonical_prefix, path_matches_prefix};
 
 /// Error returned when compiling a [`CompiledRouter`] fails.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -141,7 +141,7 @@ impl VHostTable {
             if !path_matches_prefix(path_str, p_str) {
                 continue;
             }
-            let prefix_len = p_str.len();
+            let prefix_len = canonical_prefix(p_str).len();
             match longest_prefix_len {
                 None => {
                     longest_prefix_len = Some(prefix_len);
@@ -197,7 +197,8 @@ impl CompiledRouter {
 
         let mut exact_hosts: BTreeMap<String, VHostTable> = BTreeMap::new();
         let mut wildcard_map: BTreeMap<String, VHostTable> = BTreeMap::new();
-        let mut seen: HashMap<(HostPattern, PathMatcher, HttpMethod), RouteId> = HashMap::new();
+        let mut seen: HashMap<(HostPattern, CanonicalPathKey, HttpMethod), RouteId> =
+            HashMap::new();
 
         for route in routes {
             if !route.enabled {
@@ -229,12 +230,13 @@ impl CompiledRouter {
             }
 
             for host in effective_hosts {
+                let canonical_path_key = CanonicalPathKey::from_matcher(&route.path_matcher);
                 for method in &route.methods {
-                    let key = (host.clone(), route.path_matcher.clone(), method.clone());
+                    let key = (host.clone(), canonical_path_key.clone(), method.clone());
                     if let Some(&existing_route_id) = seen.get(&key) {
                         return Err(RouterCompileError::DuplicateRoute {
                             host: key.0,
-                            path_matcher: key.1,
+                            path_matcher: route.path_matcher.clone(),
                             method: key.2,
                             existing_route_id,
                             duplicate_route_id: route.id,
@@ -344,14 +346,29 @@ impl CompiledRouter {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum CanonicalPathKey {
+    Exact(String),
+    Prefix(String),
+}
+
+impl CanonicalPathKey {
+    fn from_matcher(matcher: &PathMatcher) -> Self {
+        match matcher {
+            PathMatcher::Exact(p) => Self::Exact(p.as_str().to_owned()),
+            PathMatcher::Prefix(p) => Self::Prefix(canonical_prefix(p.as_str()).to_owned()),
+        }
+    }
+}
+
 fn sort_prefix_paths(entries: &mut [CompiledRouteEntry]) {
     entries.sort_by(|a, b| {
         let la = match &a.path_matcher {
-            PathMatcher::Prefix(p) => p.as_str().len(),
+            PathMatcher::Prefix(p) => canonical_prefix(p.as_str()).len(),
             PathMatcher::Exact(p) => p.as_str().len(),
         };
         let lb = match &b.path_matcher {
-            PathMatcher::Prefix(p) => p.as_str().len(),
+            PathMatcher::Prefix(p) => canonical_prefix(p.as_str()).len(),
             PathMatcher::Exact(p) => p.as_str().len(),
         };
         lb.cmp(&la).then_with(|| a.route_id.cmp(&b.route_id))
