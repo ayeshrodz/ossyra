@@ -1,6 +1,6 @@
 # ADR-0001: Networking Foundation Selection
 
-- **Status:** Proposed (Verification Gate: Bounded Technical Spike S1–S6 in Issue #1)
+- **Status:** Accepted (Verified by S1–S6 Technical Spike in Issue #3 / PRs #4–#6; empirical results archived in `docs/benchmarks/phase0-networking-spike.md`)
 - **Date:** 2026-12-16
 - **Deciders:** Ossyra Architecture & Core Engineering
 - **Supersedes:** None
