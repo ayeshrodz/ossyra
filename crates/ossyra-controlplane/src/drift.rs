@@ -12,7 +12,7 @@ use ossyra_domain::{
 use ossyra_telemetry::SecurityEvent;
 use serde::{Deserialize, Serialize};
 
-use crate::openapi::ImportedApiSpec;
+use crate::openapi::{ImportedApiSpec, PathTemplate, PathTemplateSegment};
 
 /// Observed HTTP request endpoint summary fed into [`DriftDetector`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,26 +154,31 @@ impl DriftDetector {
                 continue;
             }
 
-            // Pick the highest-specificity matching template (static > more literal segments).
+            // Pick the highest-specificity matching template(s):
+            // static > more literal segments > earlier literal segments (segment-wise Literal > Parameter).
             let best_specificity = matching_ops
                 .iter()
-                .map(|op| (op.path.is_static(), op.path.literal_segment_count()))
+                .map(|op| template_specificity(&op.path))
                 .max()
-                .unwrap_or((false, 0));
+                .expect("matching_ops is non-empty");
 
             let best_ops: Vec<_> = matching_ops
                 .into_iter()
-                .filter(|op| {
-                    (op.path.is_static(), op.path.literal_segment_count()) == best_specificity
-                })
+                .filter(|op| template_specificity(&op.path) == best_specificity)
                 .collect();
 
-            if let Some(matched_op) = best_ops.iter().find(|op| op.method == obs.method) {
-                if matched_op.deprecated {
+            let method_matches: Vec<_> = best_ops
+                .iter()
+                .filter(|op| op.method == obs.method)
+                .collect();
+
+            if !method_matches.is_empty() {
+                // Surface DeprecatedOperationAccessed if ANY tied matching operation is deprecated.
+                if let Some(dep_op) = method_matches.iter().find(|op| op.deprecated) {
                     findings.push(DriftFinding {
                         kind: DriftKind::DeprecatedOperationAccessed {
-                            matched_template: matched_op.path.as_str().to_owned(),
-                            operation_id: matched_op.operation_id.clone(),
+                            matched_template: dep_op.path.as_str().to_owned(),
+                            operation_id: dep_op.operation_id.clone(),
                         },
                         method: obs.method.clone(),
                         path: obs.path.clone(),
@@ -187,11 +192,9 @@ impl DriftDetector {
                 }
             } else {
                 let matched_template = best_ops[0].path.as_str().to_owned();
-                let allowed_methods: BTreeSet<HttpMethod> = best_ops
-                    .iter()
-                    .filter(|op| op.path.as_str() == matched_template)
-                    .map(|op| op.method.clone())
-                    .collect();
+                // Union allowed_methods across all tied matching templates.
+                let allowed_methods: BTreeSet<HttpMethod> =
+                    best_ops.iter().map(|op| op.method.clone()).collect();
                 findings.push(DriftFinding {
                     kind: DriftKind::UndocumentedMethod {
                         matched_template,
@@ -215,7 +218,8 @@ impl DriftDetector {
         }
     }
 
-    /// Compares observed endpoints against declared [`Route`] inventory.
+    /// Compares observed endpoints against declared [`Route`] inventory, honoring
+    /// `application_id` scoping and `Exact > longest canonical Prefix` specificity.
     #[must_use]
     pub fn analyze_routes(routes: &[Route], observed: &[ObservedEndpoint]) -> DriftReport {
         let mut matched_documented = 0usize;
@@ -224,7 +228,13 @@ impl DriftDetector {
         for obs in observed {
             let matching_routes: Vec<_> = routes
                 .iter()
-                .filter(|r| r.enabled && route_matches_path(&r.path_matcher, obs.path.as_str()))
+                .filter(|r| {
+                    r.enabled
+                        && obs
+                            .application_id
+                            .is_none_or(|app_id| r.application_id == app_id)
+                        && route_matches_path(&r.path_matcher, obs.path.as_str())
+                })
                 .collect();
 
             if matching_routes.is_empty() {
@@ -240,17 +250,25 @@ impl DriftDetector {
                 continue;
             }
 
-            if matching_routes
+            let best_specificity = matching_routes
                 .iter()
-                .any(|r| r.methods.contains(&obs.method))
-            {
+                .map(|r| route_specificity(&r.path_matcher))
+                .max()
+                .expect("matching_routes is non-empty");
+
+            let best_routes: Vec<_> = matching_routes
+                .into_iter()
+                .filter(|r| route_specificity(&r.path_matcher) == best_specificity)
+                .collect();
+
+            if best_routes.iter().any(|r| r.methods.contains(&obs.method)) {
                 matched_documented += 1;
             } else {
                 let mut allowed_methods = BTreeSet::new();
-                for r in &matching_routes {
+                for r in &best_routes {
                     allowed_methods.extend(r.methods.iter().cloned());
                 }
-                let matched_template = match &matching_routes[0].path_matcher {
+                let matched_template = match &best_routes[0].path_matcher {
                     PathMatcher::Exact(p) | PathMatcher::Prefix(p) => p.as_str().to_owned(),
                 };
                 findings.push(DriftFinding {
@@ -274,6 +292,32 @@ impl DriftDetector {
             matched_documented,
             findings,
         }
+    }
+}
+
+fn template_specificity(path: &PathTemplate) -> (bool, usize, Vec<bool>) {
+    (
+        path.is_static(),
+        path.literal_segment_count(),
+        path.segments()
+            .iter()
+            .map(|seg| matches!(seg, PathTemplateSegment::Literal(_)))
+            .collect(),
+    )
+}
+
+fn route_specificity(matcher: &PathMatcher) -> (bool, usize) {
+    match matcher {
+        PathMatcher::Exact(p) => (true, canonical_prefix_len(p.as_str())),
+        PathMatcher::Prefix(p) => (false, canonical_prefix_len(p.as_str())),
+    }
+}
+
+fn canonical_prefix_len(path: &str) -> usize {
+    if path == "/" {
+        1
+    } else {
+        path.trim_end_matches('/').len()
     }
 }
 
@@ -414,5 +458,140 @@ mod tests {
             DriftKind::UndocumentedMethod { .. }
         ));
         assert_eq!(report.findings[1].kind, DriftKind::UndocumentedPath);
+    }
+
+    #[test]
+    fn analyze_routes_scopes_by_application_id_and_enforces_exact_over_prefix_specificity() {
+        use ossyra_domain::{
+            ConfigOrigin, HostPattern, ResourceSensitivity, RetryPolicy, UpstreamId,
+        };
+
+        let app_a = ApplicationId::new();
+        let app_b = ApplicationId::new();
+        let mk_route =
+            |app_id: ApplicationId, matcher: PathMatcher, methods: BTreeSet<HttpMethod>| Route {
+                id: RouteId::new(),
+                application_id: app_id,
+                name: "r".to_owned(),
+                hosts: vec![HostPattern::parse("api.ossyra.test").unwrap()],
+                path_matcher: matcher,
+                methods,
+                upstream_id: UpstreamId::new(),
+                path_rewrite: None,
+                allow_encoded_slashes: false,
+                header_policy: Default::default(),
+                timeouts: None,
+                retry_policy: RetryPolicy::default(),
+                sensitivity: ResourceSensitivity::Standard,
+                origin: ConfigOrigin::DynamicApi,
+                provenance: Provenance::Declared,
+                enabled: true,
+            };
+
+        // Broad Prefix("/") allows POST, but specific Exact("/v1/admin") allows only GET.
+        let routes = vec![
+            mk_route(
+                app_a,
+                PathMatcher::Prefix(NormalizedPath::parse("/").unwrap()),
+                BTreeSet::from([HttpMethod::Get, HttpMethod::Post]),
+            ),
+            mk_route(
+                app_a,
+                PathMatcher::Exact(NormalizedPath::parse("/v1/admin").unwrap()),
+                BTreeSet::from([HttpMethod::Get]),
+            ),
+        ];
+
+        // 1. POST /v1/admin on app_a must hit Exact("/v1/admin") and flag UndocumentedMethod (NOT masked by Prefix("/")).
+        let mut post_admin = obs(HttpMethod::Post, "/v1/admin");
+        post_admin.application_id = Some(app_a);
+        // 2. GET /v1/admin on app_b must flag UndocumentedPath (app_a routes must not match app_b).
+        let mut other_app = obs(HttpMethod::Get, "/v1/admin");
+        other_app.application_id = Some(app_b);
+
+        let report = DriftDetector::analyze_routes(&routes, &[post_admin, other_app]);
+        assert_eq!(report.matched_documented, 0);
+        assert_eq!(report.findings.len(), 2);
+        assert!(matches!(
+            &report.findings[0].kind,
+            DriftKind::UndocumentedMethod {
+                matched_template,
+                allowed_methods,
+            } if matched_template == "/v1/admin"
+                && allowed_methods.len() == 1
+                && allowed_methods.contains(&HttpMethod::Get)
+        ));
+        assert_eq!(report.findings[1].kind, DriftKind::UndocumentedPath);
+    }
+
+    #[test]
+    fn analyze_breaks_template_ties_deterministically_surfaces_deprecated_and_unions_methods() {
+        // 1. Segment-wise tie-break: `/users/{id}` (Literal at seg 0) beats `/{tenant}/profile` (Param at seg 0).
+        let spec_tiebreak = parse_openapi_json(
+            br#"{
+                "openapi": "3.0.3",
+                "info": { "title": "TieBreak", "version": "1.0" },
+                "paths": {
+                    "/{tenant}/profile": { "post": { "operationId": "tenantProfile" } },
+                    "/users/{id}": { "get": { "operationId": "getUser" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let report =
+            DriftDetector::analyze(&spec_tiebreak, &[obs(HttpMethod::Post, "/users/profile")]);
+        assert_eq!(report.findings.len(), 1);
+        assert!(matches!(
+            &report.findings[0].kind,
+            DriftKind::UndocumentedMethod {
+                matched_template,
+                allowed_methods,
+            } if matched_template == "/users/{id}"
+                && allowed_methods.contains(&HttpMethod::Get)
+                && !allowed_methods.contains(&HttpMethod::Post)
+        ));
+
+        // 2. Equal specificity vector (`/{a}/items` vs `/{b}/items`):
+        //    - Deprecated op is surfaced even if sibling tied op is non-deprecated.
+        //    - UndocumentedMethod unions allowed_methods across tied templates.
+        let spec_equal = parse_openapi_json(
+            br#"{
+                "openapi": "3.0.3",
+                "info": { "title": "EqualSpec", "version": "1.0" },
+                "paths": {
+                    "/{a}/items": {
+                        "get": { "operationId": "getA", "deprecated": false },
+                        "post": { "operationId": "postA" }
+                    },
+                    "/{b}/items": {
+                        "get": { "operationId": "getB", "deprecated": true },
+                        "put": { "operationId": "putB" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let report_equal = DriftDetector::analyze(
+            &spec_equal,
+            &[
+                obs(HttpMethod::Get, "/foo/items"),
+                obs(HttpMethod::Delete, "/foo/items"),
+            ],
+        );
+        assert_eq!(report_equal.findings.len(), 2);
+        assert!(matches!(
+            &report_equal.findings[0].kind,
+            DriftKind::DeprecatedOperationAccessed {
+                operation_id,
+                ..
+            } if operation_id.as_deref() == Some("getB")
+        ));
+        assert!(matches!(
+            &report_equal.findings[1].kind,
+            DriftKind::UndocumentedMethod { allowed_methods, .. }
+                if allowed_methods.contains(&HttpMethod::Get)
+                    && allowed_methods.contains(&HttpMethod::Post)
+                    && allowed_methods.contains(&HttpMethod::Put)
+        ));
     }
 }

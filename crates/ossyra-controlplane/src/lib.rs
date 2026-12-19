@@ -47,7 +47,8 @@ pub use config_loader::{
 pub use drift::{DriftDetector, DriftFinding, DriftKind, DriftReport, ObservedEndpoint};
 pub use openapi::{
     DraftRouteProposal, ImportedApiSpec, ImportedOperation, MAX_IMPORTED_OPERATIONS,
-    MAX_OPENAPI_BYTES, OPENAPI_DIGEST_DOMAIN, OpenApiError, PathTemplate, PathTemplateSegment,
+    MAX_IMPORTED_PATHS, MAX_METADATA_STRING_BYTES, MAX_OPENAPI_BYTES, MAX_PATH_BYTES,
+    MAX_PATH_SEGMENTS, OPENAPI_DIGEST_DOMAIN, OpenApiError, PathTemplate, PathTemplateSegment,
     parse_openapi_json,
 };
 pub use service::{

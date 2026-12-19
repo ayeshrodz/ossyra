@@ -514,13 +514,48 @@ fn validate_upstream_hostname(upstream_name: &str, raw_host: &str) -> Result<(),
         });
     }
 
-    if raw_host
-        .bytes()
-        .any(|b| matches!(b, b'[' | b']' | b':' | b'/' | b'\\' | b'@'))
-    {
+    // Strip at most one optional trailing DNS root dot.
+    let trimmed = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(ConfigError::InvalidUpstream {
             upstream_name: upstream_name.to_owned(),
-            reason: "upstream hostname contains forbidden delimiter characters",
+            reason: "upstream hostname must be 1..=253 ASCII bytes",
+        });
+    }
+
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ConfigError::InvalidUpstream {
+                upstream_name: upstream_name.to_owned(),
+                reason: "upstream hostname contains invalid RFC 1123 DNS label",
+            });
+        }
+        // Reject POSIX inet_aton / hex-numeric labels such as 0x7f000001.
+        if label.len() >= 3
+            && (label.starts_with("0x") || label.starts_with("0X"))
+            && label[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ConfigError::InvalidUpstream {
+                upstream_name: upstream_name.to_owned(),
+                reason: "hex-numeric IP label is forbidden inside UpstreamHost::Hostname",
+            });
+        }
+        last_label = label;
+    }
+
+    // Reject all-numeric final label (blocks trailing-dot IPv4, decimal/octal/shortened inet_aton IPv4).
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "numeric-only final label / obfuscated IP literal is forbidden inside UpstreamHost::Hostname",
         });
     }
 
@@ -964,16 +999,42 @@ mod tests {
         let bootstrap = BootstrapConfig::default();
         let origin = ConfigOrigin::DynamicApi;
 
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let long_host = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
         for bad_host in [
             "",
             "   ",
+            ".",
+            "..",
             "bad host.example.com",
             "bad\r\nhost.example.com",
             "169.254.169.254",
+            "169.254.169.254.",
             "127.0.0.1",
+            "127.1",
+            "0177.0.0.1",
+            "2852039166",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.0.0.1",
             "::1",
             "[::ffff:127.0.0.1]",
             "[::1]",
+            "api.example.com?q=1",
+            "api.example.com#frag",
+            "api.example.com%20",
+            "*.example.com",
+            "a..b.example.com",
+            "-leading.example.com",
+            "trailing-.example.com",
+            long_label.as_str(),
+            long_host.as_str(),
         ] {
             let mut up = sample_upstream("bad-host-up", origin.clone(), false);
             up.targets[0].host = UpstreamHost::Hostname(bad_host.to_owned());
@@ -987,6 +1048,23 @@ mod tests {
             assert!(
                 res.is_err(),
                 "UpstreamHost::Hostname('{bad_host}') must be rejected eagerly at registration"
+            );
+        }
+
+        // Valid RFC 1123 hostnames (including single optional trailing dot) must pass.
+        for good_host in ["backend.example.com", "backend-1.internal.test."] {
+            let mut up = sample_upstream("good-host-up", origin.clone(), false);
+            up.targets[0].host = UpstreamHost::Hostname(good_host.to_owned());
+            assert!(
+                validate_and_merge_config(
+                    &bootstrap,
+                    &StaticProxyConfig::default(),
+                    &[],
+                    &[],
+                    &[up],
+                )
+                .is_ok(),
+                "valid hostname '{good_host}' should pass"
             );
         }
     }

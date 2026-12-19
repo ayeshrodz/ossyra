@@ -7,14 +7,26 @@
 use std::collections::BTreeSet;
 
 use ossyra_domain::{HttpMethod, NormalizedPath, PathMatcher, Provenance, Sha256Digest};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// Maximum accepted OpenAPI specification payload size (2 MiB).
 pub const MAX_OPENAPI_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum number of path items allowed in an OpenAPI `paths` object.
+pub const MAX_IMPORTED_PATHS: usize = 2_048;
+
 /// Maximum number of operations imported from a single OpenAPI specification.
 pub const MAX_IMPORTED_OPERATIONS: usize = 2_048;
+
+/// Maximum byte length of a single OpenAPI path template.
+pub const MAX_PATH_BYTES: usize = 2_048;
+
+/// Maximum number of `/`-separated segments in a single OpenAPI path template.
+pub const MAX_PATH_SEGMENTS: usize = 64;
+
+/// Maximum byte length for metadata strings (`info.title`, `info.version`, `operationId`).
+pub const MAX_METADATA_STRING_BYTES: usize = 256;
 
 /// Domain separator for OpenAPI specification SHA-256 digests.
 pub const OPENAPI_DIGEST_DOMAIN: &str = "ossyra.openapi.v1";
@@ -40,6 +52,8 @@ pub enum OpenApiError {
         method: String,
         detail: String,
     },
+    #[error("OpenAPI specification exceeds maximum path count ({max_paths})")]
+    TooManyPaths { count: usize, max_paths: usize },
     #[error("OpenAPI specification exceeds maximum operation count ({max_operations})")]
     TooManyOperations { count: usize, max_operations: usize },
 }
@@ -52,10 +66,29 @@ pub enum PathTemplateSegment {
 }
 
 /// Validated, regex-free OpenAPI path template (e.g., `/v1/users/{id}/profile`).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PathTemplate {
     raw: String,
     segments: Vec<PathTemplateSegment>,
+}
+
+impl Serialize for PathTemplate {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for PathTemplate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl PathTemplate {
@@ -65,6 +98,12 @@ impl PathTemplate {
             return Err(OpenApiError::InvalidPathTemplate {
                 path: raw.to_owned(),
                 detail: "path template must be non-empty and start with '/'".to_owned(),
+            });
+        }
+        if raw.len() > MAX_PATH_BYTES {
+            return Err(OpenApiError::InvalidPathTemplate {
+                path: raw[..64].to_owned(),
+                detail: format!("path template exceeds maximum length of {MAX_PATH_BYTES} bytes"),
             });
         }
         if raw.contains('?') || raw.contains('#') {
@@ -93,6 +132,14 @@ impl PathTemplate {
         let mut placeholder_path = String::with_capacity(trimmed.len());
 
         for seg in trimmed[1..].split('/') {
+            if segments.len() >= MAX_PATH_SEGMENTS {
+                return Err(OpenApiError::InvalidPathTemplate {
+                    path: raw.to_owned(),
+                    detail: format!(
+                        "path template exceeds maximum of {MAX_PATH_SEGMENTS} segments"
+                    ),
+                });
+            }
             if seg.is_empty() {
                 return Err(OpenApiError::InvalidPathTemplate {
                     path: raw.to_owned(),
@@ -126,13 +173,23 @@ impl PathTemplate {
                         detail: format!("malformed braces in path segment '{seg}'"),
                     });
                 }
-                // Validate static segment through NormalizedPath (rejects %00, %2f, %5c, invalid %, .., etc.).
-                NormalizedPath::parse(&format!("/{seg}")).map_err(|e| {
+                // Validate static segment through NormalizedPath and enforce canonical identity
+                // (rejecting percent-encoded dot segments like %2e/%2E, %00, %2f, %5c, .., etc.).
+                let seg_path = format!("/{seg}");
+                let normalized = NormalizedPath::parse(&seg_path).map_err(|e| {
                     OpenApiError::InvalidPathTemplate {
                         path: raw.to_owned(),
                         detail: e.to_string(),
                     }
                 })?;
+                if normalized.as_str() != seg_path {
+                    return Err(OpenApiError::InvalidPathTemplate {
+                        path: raw.to_owned(),
+                        detail: format!(
+                            "literal segment '{seg}' is not in canonical form (percent-encoded dot or normalization mismatch)"
+                        ),
+                    });
+                }
                 segments.push(PathTemplateSegment::Literal(seg.to_owned()));
                 placeholder_path.push('/');
                 placeholder_path.push_str(seg);
@@ -301,6 +358,12 @@ pub fn parse_openapi_json(raw: &[u8]) -> Result<ImportedApiSpec, OpenApiError> {
         .filter(|s| !s.is_empty())
         .ok_or(OpenApiError::MissingField("info.title"))?
         .to_owned();
+    if title.len() > MAX_METADATA_STRING_BYTES {
+        return Err(OpenApiError::InvalidField {
+            field: "info.title",
+            detail: format!("exceeds maximum length of {MAX_METADATA_STRING_BYTES} bytes"),
+        });
+    }
     let version = info
         .get("version")
         .and_then(serde_json::Value::as_str)
@@ -308,17 +371,37 @@ pub fn parse_openapi_json(raw: &[u8]) -> Result<ImportedApiSpec, OpenApiError> {
         .filter(|s| !s.is_empty())
         .ok_or(OpenApiError::MissingField("info.version"))?
         .to_owned();
+    if version.len() > MAX_METADATA_STRING_BYTES {
+        return Err(OpenApiError::InvalidField {
+            field: "info.version",
+            detail: format!("exceeds maximum length of {MAX_METADATA_STRING_BYTES} bytes"),
+        });
+    }
 
     let paths_obj = root
         .get("paths")
         .and_then(serde_json::Value::as_object)
         .ok_or(OpenApiError::MissingField("paths"))?;
+    if paths_obj.len() > MAX_IMPORTED_PATHS {
+        return Err(OpenApiError::TooManyPaths {
+            count: paths_obj.len(),
+            max_paths: MAX_IMPORTED_PATHS,
+        });
+    }
 
     let mut operations = Vec::new();
     let mut draft_routes = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_path_methods = BTreeSet::new();
 
     for (raw_path, path_item_val) in paths_obj {
         let template = PathTemplate::parse(raw_path)?;
+        if !seen_paths.insert(template.as_str().to_owned()) {
+            return Err(OpenApiError::InvalidField {
+                field: "paths",
+                detail: format!("duplicate normalized path template '{}'", template.as_str()),
+            });
+        }
         let path_item = path_item_val
             .as_object()
             .ok_or_else(|| OpenApiError::InvalidField {
@@ -332,11 +415,18 @@ pub fn parse_openapi_json(raw: &[u8]) -> Result<ImportedApiSpec, OpenApiError> {
             if is_non_method_path_item_key(key) {
                 continue;
             }
-            let method = HttpMethod::parse(key).map_err(|e| OpenApiError::DisallowedMethod {
-                path: raw_path.clone(),
-                method: key.clone(),
-                detail: e.to_string(),
-            })?;
+            let method = parse_openapi_method(raw_path, key)?;
+
+            if !seen_path_methods.insert((template.as_str().to_owned(), method.clone())) {
+                return Err(OpenApiError::InvalidField {
+                    field: "paths",
+                    detail: format!(
+                        "duplicate operation ({}, {})",
+                        template.as_str(),
+                        method.as_str()
+                    ),
+                });
+            }
 
             if operations.len() >= MAX_IMPORTED_OPERATIONS {
                 return Err(OpenApiError::TooManyOperations {
@@ -358,6 +448,14 @@ pub fn parse_openapi_json(raw: &[u8]) -> Result<ImportedApiSpec, OpenApiError> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            if let Some(ref op_id) = operation_id
+                && op_id.len() > MAX_METADATA_STRING_BYTES
+            {
+                return Err(OpenApiError::InvalidField {
+                    field: "operationId",
+                    detail: format!("exceeds maximum length of {MAX_METADATA_STRING_BYTES} bytes"),
+                });
+            }
             let deprecated = op_obj
                 .get("deprecated")
                 .and_then(serde_json::Value::as_bool)
@@ -404,10 +502,56 @@ pub fn parse_openapi_json(raw: &[u8]) -> Result<ImportedApiSpec, OpenApiError> {
 }
 
 fn is_supported_openapi_version(version: &str) -> bool {
-    let rest = version
+    if version.len() > 32 {
+        return false;
+    }
+    let Some(rest) = version
         .strip_prefix("3.0.")
-        .or_else(|| version.strip_prefix("3.1."));
-    rest.is_some_and(|r| r.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        .or_else(|| version.strip_prefix("3.1."))
+    else {
+        return false;
+    };
+    let (patch, prerelease) = match rest.split_once('-') {
+        Some((p, pre)) => (p, Some(pre)),
+        None => (rest, None),
+    };
+    if patch.is_empty() || patch.len() > 8 || !patch.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(pre) = prerelease
+        && (pre.is_empty()
+            || pre.len() > 20
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return false;
+    }
+    true
+}
+
+fn parse_openapi_method(raw_path: &str, key: &str) -> Result<HttpMethod, OpenApiError> {
+    if key.eq_ignore_ascii_case("connect") || key.eq_ignore_ascii_case("trace") {
+        return Err(OpenApiError::DisallowedMethod {
+            path: raw_path.to_owned(),
+            method: key.to_owned(),
+            detail: "CONNECT and TRACE are forbidden by default".to_owned(),
+        });
+    }
+    match key {
+        "get" => Ok(HttpMethod::Get),
+        "put" => Ok(HttpMethod::Put),
+        "post" => Ok(HttpMethod::Post),
+        "delete" => Ok(HttpMethod::Delete),
+        "options" => Ok(HttpMethod::Options),
+        "head" => Ok(HttpMethod::Head),
+        "patch" => Ok(HttpMethod::Patch),
+        _ => Err(OpenApiError::DisallowedMethod {
+            path: raw_path.to_owned(),
+            method: key.to_owned(),
+            detail: "expected standard lowercase OpenAPI HTTP method (get/put/post/delete/options/head/patch)".to_owned(),
+        }),
+    }
 }
 
 fn is_non_method_path_item_key(key: &str) -> bool {
@@ -536,12 +680,15 @@ mod tests {
             );
         }
 
-        // 5. > MAX_IMPORTED_OPERATIONS (2048)
+        // 5. > MAX_IMPORTED_OPERATIONS (2048) within MAX_IMPORTED_PATHS (2 methods x 1025 paths = 2050 ops)
         let mut paths = serde_json::Map::new();
-        for i in 0..=MAX_IMPORTED_OPERATIONS {
+        for i in 0..=(MAX_IMPORTED_OPERATIONS / 2) {
             paths.insert(
                 format!("/op/{i}"),
-                serde_json::json!({ "get": { "operationId": format!("op_{i}") } }),
+                serde_json::json!({
+                    "get": { "operationId": format!("get_op_{i}") },
+                    "post": { "operationId": format!("post_op_{i}") }
+                }),
             );
         }
         let doc = serde_json::json!({
@@ -570,5 +717,149 @@ mod tests {
         assert!(root.is_static());
         assert!(root.matches(&NormalizedPath::parse("/").unwrap()));
         assert!(!root.matches(&NormalizedPath::parse("/a").unwrap()));
+    }
+
+    #[test]
+    fn rejects_unbounded_paths_segments_non_standard_methods_and_duplicate_normalized_paths() {
+        // 1. > MAX_IMPORTED_PATHS empty path items DoS
+        let mut empty_paths = serde_json::Map::new();
+        for i in 0..=MAX_IMPORTED_PATHS {
+            empty_paths.insert(format!("/p/{i}"), serde_json::json!({}));
+        }
+        let doc = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "ManyPaths", "version": "1.0" },
+            "paths": empty_paths
+        });
+        assert!(matches!(
+            parse_openapi_json(&serde_json::to_vec(&doc).unwrap()),
+            Err(OpenApiError::TooManyPaths { .. })
+        ));
+
+        // 2. Path exceeding MAX_PATH_BYTES or MAX_PATH_SEGMENTS
+        let long_path = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+        assert!(matches!(
+            PathTemplate::parse(&long_path),
+            Err(OpenApiError::InvalidPathTemplate { .. })
+        ));
+        let many_segs = format!("/{}", vec!["s"; MAX_PATH_SEGMENTS + 1].join("/"));
+        assert!(matches!(
+            PathTemplate::parse(&many_segs),
+            Err(OpenApiError::InvalidPathTemplate { .. })
+        ));
+
+        // 3. Mixed-case or non-OpenAPI method keys rejected
+        for bad_key in ["GET", "Post", "PROPFIND", "bogus"] {
+            let raw = format!(
+                r#"{{"openapi":"3.0.3","info":{{"title":"T","version":"1"}},"paths":{{"/a":{{"{bad_key}":{{}}}}}}}}"#
+            );
+            assert!(
+                matches!(
+                    parse_openapi_json(raw.as_bytes()),
+                    Err(OpenApiError::DisallowedMethod { .. })
+                ),
+                "method key '{bad_key}' must be rejected"
+            );
+        }
+
+        // 4. Duplicate normalized path templates ('/v1/a' and '/v1/a/') rejected
+        let dup_paths = r#"{"openapi":"3.0.3","info":{"title":"T","version":"1"},"paths":{"/v1/a":{"get":{}},"/v1/a/":{"post":{}}}}"#;
+        assert!(matches!(
+            parse_openapi_json(dup_paths.as_bytes()),
+            Err(OpenApiError::InvalidField { field: "paths", .. })
+        ));
+    }
+
+    #[test]
+    fn path_template_rejects_percent_encoded_dots_and_validates_on_deserialize() {
+        for bad in ["/%2e", "/v1/%2E/admin", "/v1/%2e%2e/admin"] {
+            assert!(
+                matches!(
+                    PathTemplate::parse(bad),
+                    Err(OpenApiError::InvalidPathTemplate { .. })
+                ),
+                "path '{bad}' must be rejected"
+            );
+        }
+
+        let valid = PathTemplate::parse("/v1/users/{id}").unwrap();
+        let json = serde_json::to_string(&valid).unwrap();
+        assert_eq!(json, "\"/v1/users/{id}\"");
+        assert_eq!(serde_json::from_str::<PathTemplate>(&json).unwrap(), valid);
+
+        // Tampered JSON bypassing parse must fail Deserialize.
+        assert!(serde_json::from_str::<PathTemplate>("\"/../admin\"").is_err());
+        assert!(serde_json::from_str::<PathTemplate>("\"/%2e\"").is_err());
+        assert!(serde_json::from_str::<PathTemplate>(r#"{"raw":"/bad","segments":[]}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_versions_oversized_metadata_and_deeply_nested_json_dos() {
+        // 1. Malformed OpenAPI version strings
+        for bad_ver in ["3.0.", "3.0.0\r\n", "3.0.0 bad", "3.0.123456789", "3.1.0-"] {
+            let raw = serde_json::json!({
+                "openapi": bad_ver,
+                "info": { "title": "T", "version": "1" },
+                "paths": {}
+            });
+            assert!(
+                matches!(
+                    parse_openapi_json(&serde_json::to_vec(&raw).unwrap()),
+                    Err(OpenApiError::UnsupportedVersion { .. })
+                ),
+                "version '{bad_ver}' must be rejected"
+            );
+        }
+
+        // Valid pre-release version passes
+        let prerelease =
+            r#"{"openapi":"3.1.0-rc.1","info":{"title":"T","version":"1"},"paths":{}}"#;
+        assert!(parse_openapi_json(prerelease.as_bytes()).is_ok());
+
+        // 2. Oversized info.title / info.version / operationId
+        let too_long = "x".repeat(MAX_METADATA_STRING_BYTES + 1);
+        let bad_title = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": { "title": too_long, "version": "1" },
+            "paths": {}
+        });
+        assert!(matches!(
+            parse_openapi_json(&serde_json::to_vec(&bad_title).unwrap()),
+            Err(OpenApiError::InvalidField {
+                field: "info.title",
+                ..
+            })
+        ));
+        let bad_op_id = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": { "title": "T", "version": "1" },
+            "paths": { "/a": { "get": { "operationId": "y".repeat(MAX_METADATA_STRING_BYTES + 1) } } }
+        });
+        assert!(matches!(
+            parse_openapi_json(&serde_json::to_vec(&bad_op_id).unwrap()),
+            Err(OpenApiError::InvalidField {
+                field: "operationId",
+                ..
+            })
+        ));
+
+        // 3. > 128-level nested JSON DoS fails closed via serde_json recursion limit
+        let depth = 200;
+        let mut nested = String::with_capacity(depth * 6 + 64);
+        nested.push_str(
+            r#"{"openapi":"3.0.3","info":{"title":"T","version":"1"},"paths":{"/a":{"get":{"x":"#,
+        );
+        for _ in 0..depth {
+            nested.push_str("{\"a\":");
+        }
+        nested.push('1');
+        for _ in 0..depth {
+            nested.push('}');
+        }
+        nested.push_str("}}}}");
+        assert!(matches!(
+            parse_openapi_json(nested.as_bytes()),
+            Err(OpenApiError::InvalidJson(_))
+        ));
     }
 }
