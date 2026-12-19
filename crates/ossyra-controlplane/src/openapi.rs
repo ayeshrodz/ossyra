@@ -102,7 +102,7 @@ impl PathTemplate {
         }
         if raw.len() > MAX_PATH_BYTES {
             return Err(OpenApiError::InvalidPathTemplate {
-                path: raw[..64].to_owned(),
+                path: raw.chars().take(64).collect(),
                 detail: format!("path template exceeds maximum length of {MAX_PATH_BYTES} bytes"),
             });
         }
@@ -558,7 +558,10 @@ fn is_non_method_path_item_key(key: &str) -> bool {
     matches!(
         key,
         "summary" | "description" | "servers" | "parameters" | "$ref"
-    ) || key.len() >= 2 && key[..2].eq_ignore_ascii_case("x-")
+    ) || key
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-"))
 }
 
 #[cfg(test)]
@@ -860,6 +863,24 @@ mod tests {
         assert!(matches!(
             parse_openapi_json(nested.as_bytes()),
             Err(OpenApiError::InvalidJson(_))
+        ));
+    }
+
+    #[test]
+    fn multibyte_utf8_oversized_path_and_path_item_key_do_not_panic() {
+        // 1. Oversized path whose 64th byte falls inside a multi-byte UTF-8 codepoint.
+        let utf8_oversized_path = format!("/{}", "é".repeat(MAX_PATH_BYTES));
+        assert!(matches!(
+            PathTemplate::parse(&utf8_oversized_path),
+            Err(OpenApiError::InvalidPathTemplate { .. })
+        ));
+
+        // 2. Multi-byte UTF-8 path-item key whose 2nd byte falls inside a 3-byte codepoint.
+        let utf8_key_spec =
+            r#"{"openapi":"3.0.3","info":{"title":"T","version":"1"},"paths":{"/a":{"€":{}}}}"#;
+        assert!(matches!(
+            parse_openapi_json(utf8_key_spec.as_bytes()),
+            Err(OpenApiError::DisallowedMethod { .. })
         ));
     }
 }
