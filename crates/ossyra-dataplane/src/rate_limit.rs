@@ -178,6 +178,26 @@ impl RateLimiter {
         state.buckets.insert(key, bucket);
         decision
     }
+
+    /// Prunes state for retired policy versions not present in `active_policy_versions`.
+    pub fn prune_inactive(
+        &self,
+        active_policy_versions: &std::collections::HashSet<PolicyVersionId>,
+    ) -> usize {
+        let mut guard = self.rules.lock().expect("rate limiter mutex poisoned");
+        let before = guard.len();
+        guard.retain(|version_id, _| active_policy_versions.contains(version_id));
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns the number of policy versions currently tracked in memory.
+    #[must_use]
+    pub fn tracked_rule_count(&self) -> usize {
+        self.rules
+            .lock()
+            .expect("rate limiter mutex poisoned")
+            .len()
+    }
 }
 
 fn derive_key(
