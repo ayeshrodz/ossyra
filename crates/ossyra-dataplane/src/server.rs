@@ -188,7 +188,11 @@ impl DataPlaneServer {
         let resolver = config
             .dns_resolver
             .unwrap_or_else(|| Arc::new(SystemDnsResolver));
-        let transport_pool = UpstreamTransportPool::new(Arc::clone(&config.ssrf_policy), resolver);
+        let mut effective_ssrf = (*config.ssrf_policy).clone();
+        if !effective_ssrf.self_listeners.contains(&addr) {
+            effective_ssrf.self_listeners.push(addr);
+        }
+        let transport_pool = UpstreamTransportPool::new(Arc::new(effective_ssrf), resolver);
 
         let shared = Arc::new(SharedState {
             listener_id: config.listener_id,
@@ -381,18 +385,20 @@ async fn serve_strict_h1<IO>(
 
     let conn = h1_builder.serve_connection(io, svc);
     let watched = conn_watcher.watch(conn);
+    let mut cancelled = false;
     tokio::select! {
-        res = watched => {
-            if res.is_err() {
-                let status = rejected.lock().expect("rejected lock").take();
-                if let Some(status) = status {
-                    let mut w = writer.lock().await;
-                    let _ = write_raw_h1_error(&mut *w, status).await;
-                    let _ = w.shutdown().await;
-                }
-            }
+        _res = watched => {}
+        () = conn_cancel.cancelled() => {
+            cancelled = true;
         }
-        () = conn_cancel.cancelled() => {}
+    }
+    if !cancelled {
+        let status = rejected.lock().expect("rejected lock").take();
+        if let Some(status) = status {
+            let mut w = writer.lock().await;
+            let _ = write_raw_h1_error(&mut *w, status).await;
+            let _ = w.shutdown().await;
+        }
     }
 }
 

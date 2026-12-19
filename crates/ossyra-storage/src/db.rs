@@ -650,6 +650,63 @@ impl SqliteStorage {
         }
         Ok(out)
     }
+
+    /// Creates a consistent online backup of the SQLite database using `VACUUM INTO` inside a
+    /// private `0700` sibling temp directory, sets `0600` permissions, and atomically publishes
+    /// via `hard_link` (rejecting any existing file or dangling symlink at `out_path`).
+    pub fn backup_to(&self, out_path: impl AsRef<Path>) -> Result<(), StorageError> {
+        let out_path = out_path.as_ref();
+        match std::fs::symlink_metadata(out_path) {
+            Ok(_) => {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("backup output path '{}' already exists", out_path.display()),
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let tmp_dir_name = format!(".ossyra-backup-{}", ossyra_domain::SnapshotId::new());
+        let tmp_dir = parent.join(tmp_dir_name);
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&tmp_dir)?;
+        }
+
+        let tmp_file = tmp_dir.join("backup.db");
+        let result = (|| -> Result<(), StorageError> {
+            let target_str = tmp_file.to_str().ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "backup output path must be valid UTF-8",
+                ))
+            })?;
+            self.conn.execute("VACUUM INTO ?1", params![target_str])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_file, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::hard_link(&tmp_file, out_path)?;
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&tmp_file);
+        let _ = std::fs::remove_dir(&tmp_dir);
+        result
+    }
 }
 
 /// Persisted security event row stored in SQLite `security_events`.

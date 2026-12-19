@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ossyra",
+    "crates/ossyra-admin",
     "crates/ossyra-controlplane",
     "crates/ossyra-domain",
     "crates/ossyra-policy",
@@ -41,7 +43,7 @@ socket2 = "0.6"
 subtle = "2"
 thiserror = "2"
 time = "0.3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"

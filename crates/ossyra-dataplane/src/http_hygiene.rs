@@ -1208,6 +1208,11 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for StrictH1Io<IO> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // Defer underlying stream shutdown when `StrictH1Io` rejected the request so
+        // `serve_strict_h1` can still write the 400/431/408 error response over TLS/TCP.
+        if self.rejected.lock().expect("rejected lock").is_some() {
+            return Poll::Ready(Ok(()));
+        }
         let mut guard = match self.writer.try_lock() {
             Ok(g) => g,
             Err(_) => {
