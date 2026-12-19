@@ -650,6 +650,36 @@ impl SqliteStorage {
         }
         Ok(out)
     }
+
+    /// Creates a consistent online backup of the SQLite database using `VACUUM INTO` and
+    /// enforces owner-only `0600` permissions on Unix.
+    pub fn backup_to(&self, out_path: impl AsRef<Path>) -> Result<(), StorageError> {
+        let out_path = out_path.as_ref();
+        if out_path.exists() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("backup output path '{}' already exists", out_path.display()),
+            )));
+        }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let target_str = out_path.to_str().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup output path must be valid UTF-8",
+            ))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![target_str])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
 }
 
 /// Persisted security event row stored in SQLite `security_events`.

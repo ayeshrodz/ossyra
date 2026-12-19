@@ -492,6 +492,57 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "ossyra"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ossyra-admin",
+ "ossyra-controlplane",
+ "ossyra-dataplane",
+ "ossyra-domain",
+ "ossyra-policy",
+ "ossyra-storage",
+ "ossyra-telemetry",
+ "ossyra-test-harness",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "ossyra-admin"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ossyra-controlplane",
+ "ossyra-domain",
+ "ossyra-storage",
+ "ossyra-telemetry",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ossyra-controlplane"
 version = "0.0.0"
 dependencies = [

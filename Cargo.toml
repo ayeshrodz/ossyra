@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ossyra",
+    "crates/ossyra-admin",
     "crates/ossyra-controlplane",
     "crates/ossyra-domain",
     "crates/ossyra-policy",

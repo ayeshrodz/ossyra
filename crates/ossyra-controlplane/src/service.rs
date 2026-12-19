@@ -1315,6 +1315,44 @@ impl ControlPlaneService {
         Ok(storage.list_audit_records(after_seq, limit)?)
     }
 
+    /// Verifies the full SHA-256 hash chain over persisted audit records.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainStatus, ControlPlaneError> {
+        let storage = self.storage.lock().expect("storage lock poisoned");
+        Ok(storage.verify_audit_chain()?)
+    }
+
+    /// Lists all active routes (static + dynamic).
+    pub fn list_routes(&self) -> Result<Vec<Route>, ControlPlaneError> {
+        let static_cfg = self
+            .static_config
+            .lock()
+            .expect("static_config lock poisoned")
+            .clone();
+        let storage = self.storage.lock().expect("storage lock poisoned");
+        let mut out = static_cfg.routes;
+        out.extend(storage.list_routes()?);
+        Ok(out)
+    }
+
+    /// Lists all active upstreams (static + dynamic).
+    pub fn list_upstreams(&self) -> Result<Vec<Upstream>, ControlPlaneError> {
+        let static_cfg = self
+            .static_config
+            .lock()
+            .expect("static_config lock poisoned")
+            .clone();
+        let storage = self.storage.lock().expect("storage lock poisoned");
+        let mut out = static_cfg.upstreams;
+        out.extend(storage.list_upstreams()?);
+        Ok(out)
+    }
+
+    /// Lists all persisted security policies.
+    pub fn list_policies(&self) -> Result<Vec<SecurityPolicy>, ControlPlaneError> {
+        let storage = self.storage.lock().expect("storage lock poisoned");
+        Ok(storage.list_security_policies()?)
+    }
+
     /// Returns a live control-plane and data-plane status snapshot.
     pub fn status(&self) -> Result<ControlPlaneStatus, ControlPlaneError> {
         let static_cfg = self
