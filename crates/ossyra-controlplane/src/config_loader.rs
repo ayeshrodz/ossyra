@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use ossyra_domain::{
@@ -460,28 +460,68 @@ fn validate_upstream_against_bootstrap(
                 reason: "upstream target weight must be greater than zero",
             });
         }
-        if let UpstreamHost::LiteralIp(ip) = target.host {
-            if target.scheme == UpstreamScheme::Https
-                && target
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .is_empty()
-            {
-                return Err(ConfigError::InvalidUpstream {
-                    upstream_name: upstream.name.clone(),
-                    reason: "HTTPS literal-IP upstream target requires non-empty tls_server_name",
-                });
-            }
-            let addr = SocketAddr::new(ip, target.port);
-            validate_literal_target(addr, &upstream.origin, &ssrf_policy).map_err(|e| {
-                ConfigError::SsrfViolation {
-                    upstream_name: upstream.name.clone(),
-                    detail: e.to_string(),
+        match &target.host {
+            UpstreamHost::LiteralIp(ip) => {
+                if target.scheme == UpstreamScheme::Https
+                    && target
+                        .tls_server_name
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(ConfigError::InvalidUpstream {
+                        upstream_name: upstream.name.clone(),
+                        reason: "HTTPS literal-IP upstream target requires non-empty tls_server_name",
+                    });
                 }
-            })?;
+                let addr = SocketAddr::new(*ip, target.port);
+                validate_literal_target(addr, &upstream.origin, &ssrf_policy).map_err(|e| {
+                    ConfigError::SsrfViolation {
+                        upstream_name: upstream.name.clone(),
+                        detail: e.to_string(),
+                    }
+                })?;
+            }
+            UpstreamHost::Hostname(raw_host) => {
+                validate_upstream_hostname(&upstream.name, raw_host)?;
+            }
         }
+    }
+
+    Ok(())
+}
+
+fn validate_upstream_hostname(upstream_name: &str, raw_host: &str) -> Result<(), ConfigError> {
+    if raw_host.is_empty()
+        || !raw_host.is_ascii()
+        || raw_host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "upstream hostname must be non-empty ASCII without whitespace or control characters",
+        });
+    }
+
+    let unwrapped = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if unwrapped.parse::<IpAddr>().is_ok() {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "IP literal is forbidden inside UpstreamHost::Hostname; use UpstreamHost::LiteralIp",
+        });
+    }
+
+    if raw_host
+        .bytes()
+        .any(|b| matches!(b, b'[' | b']' | b':' | b'/' | b'\\' | b'@'))
+    {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "upstream hostname contains forbidden delimiter characters",
+        });
     }
 
     Ok(())
@@ -917,5 +957,37 @@ mod tests {
             ),
             Err(ConfigError::InvalidUpstream { .. })
         ));
+    }
+
+    #[test]
+    fn eager_ssrf_rejects_empty_whitespace_control_and_ip_literals_in_hostname() {
+        let bootstrap = BootstrapConfig::default();
+        let origin = ConfigOrigin::DynamicApi;
+
+        for bad_host in [
+            "",
+            "   ",
+            "bad host.example.com",
+            "bad\r\nhost.example.com",
+            "169.254.169.254",
+            "127.0.0.1",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::1]",
+        ] {
+            let mut up = sample_upstream("bad-host-up", origin.clone(), false);
+            up.targets[0].host = UpstreamHost::Hostname(bad_host.to_owned());
+            let res = validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig::default(),
+                &[],
+                &[],
+                &[up],
+            );
+            assert!(
+                res.is_err(),
+                "UpstreamHost::Hostname('{bad_host}') must be rejected eagerly at registration"
+            );
+        }
     }
 }

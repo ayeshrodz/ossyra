@@ -30,6 +30,8 @@
 
 pub mod compiler;
 pub mod config_loader;
+pub mod drift;
+pub mod openapi;
 pub mod service;
 
 pub use compiler::{
@@ -42,7 +44,14 @@ pub use config_loader::{
     validate_and_merge_config, validate_intelligence_egress_mutation,
     validate_listener_bootstrap_immutability,
 };
+pub use drift::{DriftDetector, DriftFinding, DriftKind, DriftReport, ObservedEndpoint};
+pub use openapi::{
+    DraftRouteProposal, ImportedApiSpec, ImportedOperation, MAX_IMPORTED_OPERATIONS,
+    MAX_OPENAPI_BYTES, OPENAPI_DIGEST_DOMAIN, OpenApiError, PathTemplate, PathTemplateSegment,
+    parse_openapi_json,
+};
 pub use service::{
     ControlPlaneError, ControlPlaneService, ControlPlaneStatus, InventoryCounts,
-    TelemetryAggregationCounters, TelemetryConsumerHandle, TelemetryIngestedSnapshot,
+    OpenApiImportError, TelemetryAggregationCounters, TelemetryConsumerHandle,
+    TelemetryIngestedSnapshot,
 };
