@@ -56,6 +56,8 @@ pub enum RuntimeError {
     Telemetry(#[from] TelemetryError),
     #[error("admin server error: {0}")]
     Admin(#[from] AdminError),
+    #[error("listener {0} requires TLS but no initialized TLS bundle was provided")]
+    MissingTlsBundle(ListenerId),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -135,40 +137,57 @@ impl OssyraRuntime {
         let ssrf_policy = Arc::new(policy);
 
         let shared_health = Arc::new(health_view);
-        let mut dataplanes = Vec::with_capacity(listeners.len());
-        for listener in listeners {
-            let lid = listener.bootstrap.id;
-            let tls_mode = if let Some((_, cfg, _)) = config.initial_tls.get(&lid) {
-                let require_sni = listener.runtime.tls.as_ref().is_none_or(|t| t.require_sni);
-                ListenerTlsMode::TlsAlpn {
-                    server_config: Arc::clone(cfg),
-                    require_sni,
-                }
-            } else {
-                ListenerTlsMode::PlaintextHttp1
-            };
+        let mut dataplanes: Vec<(ListenerId, DataPlaneHandle)> =
+            Vec::with_capacity(listeners.len());
 
-            let handle = DataPlaneServer::start(
-                DataPlaneConfig {
-                    listener_id: lid,
-                    bind_addr: listener.bootstrap.bind_addr,
-                    tls: tls_mode,
-                    limits: listener.runtime.limits,
-                    timeouts: listener.runtime.timeouts,
-                    ssrf_policy: Arc::clone(&ssrf_policy),
-                    shutdown_drain_timeout: config.shutdown_drain_timeout,
-                    redaction_rules: RedactionRules::default(),
-                    dns_resolver: config.dns_resolver.clone(),
-                    upstream_tls_override: config.upstream_tls_override.clone(),
-                },
-                control_plane.snapshot_reader(),
-                emitter.clone(),
-                Arc::clone(&metrics),
-                Arc::clone(&shared_health),
-            )
-            .await?;
+        let start_res: Result<(), RuntimeError> = async {
+            for listener in listeners {
+                let lid = listener.bootstrap.id;
+                let tls_mode = if let Some((_, cfg, _)) = config.initial_tls.get(&lid) {
+                    let require_sni = listener.runtime.tls.as_ref().is_none_or(|t| t.require_sni);
+                    ListenerTlsMode::TlsAlpn {
+                        server_config: Arc::clone(cfg),
+                        require_sni,
+                    }
+                } else if listener.runtime.tls.is_some() {
+                    return Err(RuntimeError::MissingTlsBundle(lid));
+                } else {
+                    ListenerTlsMode::PlaintextHttp1
+                };
 
-            dataplanes.push((lid, handle));
+                let handle = DataPlaneServer::start(
+                    DataPlaneConfig {
+                        listener_id: lid,
+                        bind_addr: listener.bootstrap.bind_addr,
+                        tls: tls_mode,
+                        limits: listener.runtime.limits,
+                        timeouts: listener.runtime.timeouts,
+                        ssrf_policy: Arc::clone(&ssrf_policy),
+                        shutdown_drain_timeout: config.shutdown_drain_timeout,
+                        redaction_rules: RedactionRules::default(),
+                        dns_resolver: config.dns_resolver.clone(),
+                        upstream_tls_override: config.upstream_tls_override.clone(),
+                    },
+                    control_plane.snapshot_reader(),
+                    emitter.clone(),
+                    Arc::clone(&metrics),
+                    Arc::clone(&shared_health),
+                )
+                .await?;
+
+                dataplanes.push((lid, handle));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = start_res {
+            for (_, dp) in dataplanes {
+                dp.shutdown().await;
+            }
+            admin.shutdown().await;
+            telemetry_consumer.shutdown().await;
+            return Err(err);
         }
 
         Ok(Self {

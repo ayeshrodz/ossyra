@@ -609,3 +609,263 @@ async fn cli_init_validate_and_backup_subcommands_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn admin_rejects_non_utf8_origin_missing_content_type_and_returns_policy_ids() {
+    let storage = SqliteStorage::open_in_memory().unwrap();
+    let metrics = Arc::new(TelemetryMetrics::default());
+    let health = DataPlaneHealthView::new(Arc::clone(&metrics));
+    let cp = Arc::new(
+        ControlPlaneService::bootstrap(
+            BootstrapConfig::default(),
+            StaticProxyConfig::default(),
+            storage,
+            None,
+            health,
+        )
+        .unwrap(),
+    );
+
+    let token_ref = SecretRef::parse("env://OSSYRA_ADMIN_TOKEN").unwrap();
+    let secrets: Arc<dyn SecretReader> = Arc::new(StaticSecretReader {
+        scope: SecretScope::AdminToken,
+        expected_ref: token_ref.as_str().to_owned(),
+        value: b"tok-123".to_vec(),
+    });
+
+    let handle = AdminServer::start(
+        AdminConfig {
+            transport: AdminTransport::LoopbackHttp {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                token_ref,
+                secret_reader: secrets,
+            },
+            static_config_path: None,
+            max_body_bytes: 1024 * 1024,
+        },
+        cp,
+        metrics,
+    )
+    .await
+    .unwrap();
+    let addr = handle.http_addr().unwrap();
+
+    // 1. Non-UTF8 Origin header MUST be rejected with 403 Forbidden.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut raw = b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-123\r\nOrigin: ".to_vec();
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        tcp.write_all(&raw).await.unwrap();
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 403 "),
+            "non-UTF8 Origin must return 403, got: {text}"
+        );
+    }
+
+    // 2. Duplicate Authorization header MUST be rejected with 401.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-123\r\nAuthorization: Bearer tok-123\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 401 "),
+            "duplicate Authorization must return 401, got: {text}"
+        );
+    }
+
+    // 3. POST /api/v1/routes without Content-Type: application/json MUST return 415.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /api/v1/routes HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-123\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 415 "),
+            "missing Content-Type must return 415, got: {text}"
+        );
+    }
+
+    // 4. POST /api/v1/policies returns accurate policy_id and policy_version_id.
+    {
+        let policy_id = ossyra_domain::SecurityPolicyId::new();
+        let version_id = ossyra_domain::PolicyVersionId::new();
+        let policy = ossyra_domain::SecurityPolicy {
+            id: policy_id,
+            name: "p1".to_owned(),
+            rationale: "test".to_owned(),
+            scope: ossyra_domain::PolicyScope::Global,
+            active_version_id: None,
+            canary_version_id: None,
+            last_known_good_version_id: None,
+            risk_class: ossyra_domain::RiskClass::Low,
+            runtime_failure_mode: ossyra_domain::PolicyRuntimeFailureMode::FailClosed,
+            created_at: ts(100),
+            updated_at: ts(100),
+        };
+        let initial_version = ossyra_domain::PolicyVersion {
+            id: version_id,
+            policy_id,
+            version: 1,
+            schema_version: 1,
+            lifecycle_state: ossyra_domain::PolicyLifecycleState::Proposed,
+            conditions: Vec::new(),
+            action_spec: ossyra_domain::PolicyActionSpec::Advisory(
+                ossyra_domain::AdvisoryAction::ObserveOnly,
+            ),
+            priority: 10,
+            effective_from: None,
+            expires_at: None,
+            provenance: Provenance::Declared,
+            evidence: Vec::new(),
+            proposed_by: ossyra_domain::ActorRef::new("operator", "alice"),
+            approval: None,
+            simulation_report_id: None,
+            content_digest: ossyra_domain::Sha256Digest::compute("ossyra.policy.v1", b"p1"),
+            created_at: ts(100),
+        };
+        let body = serde_json::json!({
+            "policy": policy,
+            "initial_version": initial_version,
+        })
+        .to_string();
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let raw = format!(
+            "POST /api/v1/policies HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-123\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tcp.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 201 "),
+            "expected 201, got: {text}"
+        );
+        let json_body = text.split("\r\n\r\n").nth(1).unwrap();
+        let val: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(val["policy_id"], policy_id.to_string());
+        assert_eq!(val["policy_version_id"], version_id.to_string());
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn runtime_fails_closed_on_missing_tls_bundle_and_cleans_up_admin_socket() {
+    let dir = temp_dir("missing-tls");
+    let uds_path = dir.join("nested").join("admin.sock");
+    let listener_id = ListenerId::new();
+
+    let static_config = StaticProxyConfig {
+        listeners: vec![ListenerConfig {
+            bootstrap: ListenerBootstrapConfig {
+                id: listener_id,
+                name: "tls-required".to_owned(),
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                protocols: ListenerProtocols::Http1AndHttp2,
+            },
+            runtime: ListenerRuntimePolicy {
+                listener_id,
+                tls: Some(ossyra_domain::ListenerTlsConfig {
+                    cert_ref: SecretRef::parse("systemd-cred://cert").unwrap(),
+                    key_ref: SecretRef::parse("systemd-cred://key").unwrap(),
+                    require_sni: true,
+                }),
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: Vec::new(),
+            },
+        }],
+        ..StaticProxyConfig::default()
+    };
+
+    let res = OssyraRuntime::start(RuntimeConfig {
+        bootstrap: BootstrapConfig::default(),
+        static_config,
+        db_path: None,
+        admin_transport: AdminTransport::UnixSocket {
+            path: uds_path.clone(),
+            allowed_uid: None,
+        },
+        static_config_path: None,
+        tls_secrets: None,
+        initial_tls: BTreeMap::new(),
+        dns_resolver: None,
+        upstream_tls_override: None,
+        ssrf_policy_override: None,
+        shutdown_drain_timeout: Duration::from_secs(2),
+    })
+    .await;
+
+    assert!(
+        matches!(res, Err(ossyra::RuntimeError::MissingTlsBundle(id)) if id == listener_id),
+        "listener with tls configured MUST fail closed instead of downgrading to plaintext"
+    );
+    // Partial startup cleanup must have removed the UDS socket file.
+    assert!(!uds_path.exists());
+    // Created parent directory must have 0700 permissions.
+    let parent_mode = std::fs::metadata(uds_path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(parent_mode, 0o700);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn backup_rejects_dangling_symlink_init_no_overwrite_and_status_rejects_non_loopback() {
+    let dir = temp_dir("sec-cli");
+    let db_path = dir.join("state.db");
+    let dangling = dir.join("dangling.db");
+
+    // 1. Dangling symlink at backup destination MUST be rejected.
+    std::os::unix::fs::symlink(dir.join("nonexistent-target.db"), &dangling).unwrap();
+    let storage = SqliteStorage::open(&db_path).unwrap();
+    assert!(
+        storage.backup_to(&dangling).is_err(),
+        "backup_to must reject dangling symlinks"
+    );
+
+    // 2. ossyra init MUST NOT overwrite existing bootstrap.toml / ossyra.toml.
+    let init_dir = dir.join("cfg");
+    let cmd1 = parse_args(["ossyra", "init", "--dir", init_dir.to_str().unwrap()]).unwrap();
+    execute_command(cmd1.clone())
+        .await
+        .expect("first init succeeds");
+    assert!(
+        execute_command(cmd1).await.is_err(),
+        "second init must fail rather than overwriting existing config"
+    );
+
+    // 3. ossyra status MUST reject non-loopback --admin-url.
+    let bad_status = parse_args([
+        "ossyra",
+        "status",
+        "--admin-url",
+        "http://evil.attacker.test:8081",
+    ])
+    .unwrap();
+    assert!(execute_command(bad_status).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

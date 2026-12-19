@@ -188,7 +188,11 @@ impl DataPlaneServer {
         let resolver = config
             .dns_resolver
             .unwrap_or_else(|| Arc::new(SystemDnsResolver));
-        let transport_pool = UpstreamTransportPool::new(Arc::clone(&config.ssrf_policy), resolver);
+        let mut effective_ssrf = (*config.ssrf_policy).clone();
+        if !effective_ssrf.self_listeners.contains(&addr) {
+            effective_ssrf.self_listeners.push(addr);
+        }
+        let transport_pool = UpstreamTransportPool::new(Arc::new(effective_ssrf), resolver);
 
         let shared = Arc::new(SharedState {
             listener_id: config.listener_id,

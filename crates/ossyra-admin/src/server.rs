@@ -27,8 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::auth::{
-    AdminAuthError, validate_loopback_host, validate_origin_csrf, verify_bearer_token,
-    verify_unix_peer_uid,
+    AdminAuthError, validate_loopback_host, verify_bearer_token, verify_unix_peer_uid,
 };
 
 /// Default maximum request body size for admin mutations (1 MiB).
@@ -170,8 +169,16 @@ impl AdminServer {
                 prepare_stale_socket(&path)?;
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
+                    && !parent.exists()
                 {
-                    std::fs::create_dir_all(parent)?;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder.create(parent)?;
                 }
                 let listener = UnixListener::bind(&path)?;
                 #[cfg(unix)]
@@ -353,13 +360,9 @@ async fn handle_admin_request(
     state: Arc<AdminState>,
     auth: HttpAuthMode,
 ) -> Response<Full<Bytes>> {
-    // Enforce Origin CSRF guard on all admin transports.
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok());
-    if let Err(err) = validate_origin_csrf(origin) {
-        return auth_error_response(err);
+    // Enforce Origin CSRF guard on all admin transports (reject even if header is non-UTF8).
+    if req.headers().contains_key(header::ORIGIN) {
+        return auth_error_response(AdminAuthError::ForbiddenOrigin);
     }
 
     let actor = match &auth {
@@ -368,17 +371,24 @@ async fn handle_admin_request(
             token_ref,
             secret_reader,
         } => {
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok());
+            let host_headers: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+            if host_headers.len() != 1 {
+                return auth_error_response(AdminAuthError::BadHost);
+            }
+            let host = host_headers[0].to_str().ok();
             if let Err(err) = validate_loopback_host(host) {
                 return auth_error_response(err);
             }
-            let auth_hdr = req
+
+            let auth_headers: Vec<_> = req
                 .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok());
+                .get_all(header::AUTHORIZATION)
+                .iter()
+                .collect();
+            if auth_headers.len() != 1 {
+                return auth_error_response(AdminAuthError::Unauthorized);
+            }
+            let auth_hdr = auth_headers[0].to_str().ok();
             if let Err(err) = verify_bearer_token(auth_hdr, secret_reader.as_ref(), token_ref) {
                 return auth_error_response(err);
             }
@@ -437,6 +447,9 @@ async fn handle_admin_request(
             Err(err) => cp_error_response(err),
         },
         (Method::POST, "/api/v1/routes") => {
+            if let Err(resp) = require_json_content_type(req.headers()) {
+                return resp;
+            }
             let body = match read_bounded_body(req, state.max_body_bytes).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
@@ -467,6 +480,9 @@ async fn handle_admin_request(
             Err(err) => cp_error_response(err),
         },
         (Method::POST, "/api/v1/upstreams") => {
+            if let Err(resp) = require_json_content_type(req.headers()) {
+                return resp;
+            }
             let body = match read_bounded_body(req, state.max_body_bytes).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
@@ -500,6 +516,9 @@ async fn handle_admin_request(
             Err(err) => cp_error_response(err),
         },
         (Method::POST, "/api/v1/policies") => {
+            if let Err(resp) = require_json_content_type(req.headers()) {
+                return resp;
+            }
             let body = match read_bounded_body(req, state.max_body_bytes).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
@@ -513,6 +532,8 @@ async fn handle_admin_request(
                     );
                 }
             };
+            let policy_id = payload.policy.id;
+            let policy_version_id = payload.initial_version.id;
             match state.control_plane.propose_policy(
                 &actor,
                 payload.policy,
@@ -521,7 +542,8 @@ async fn handle_admin_request(
                 Ok(rec) => json_response(
                     StatusCode::CREATED,
                     &serde_json::json!({
-                        "policy_id": rec.target_id,
+                        "policy_id": policy_id.to_string(),
+                        "policy_version_id": policy_version_id.to_string(),
                         "audit_record_id": rec.id.to_string(),
                     }),
                 ),
@@ -615,6 +637,30 @@ async fn handle_admin_request(
         }
         _ => error_json(StatusCode::NOT_FOUND, "unknown admin endpoint"),
     }
+}
+
+fn require_json_content_type(headers: &http::HeaderMap) -> Result<(), Response<Full<Bytes>>> {
+    let ct_values: Vec<_> = headers.get_all(header::CONTENT_TYPE).iter().collect();
+    if ct_values.len() != 1 {
+        return Err(error_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ));
+    }
+    let Ok(ct) = ct_values[0].to_str() else {
+        return Err(error_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be valid UTF-8 application/json",
+        ));
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err(error_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ));
+    }
+    Ok(())
 }
 
 async fn read_bounded_body(

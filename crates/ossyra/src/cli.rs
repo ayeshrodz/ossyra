@@ -1,6 +1,8 @@
 //! Pure-Rust CLI parser and subcommand executor (`init`, `validate`, `start`, `status`, `backup`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +10,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use ossyra_admin::AdminTransport;
+use ossyra_admin::{AdminTransport, validate_loopback_host};
 use ossyra_controlplane::{
     ControlPlaneService, StaticProxyConfig, load_bootstrap_file, load_static_config_file,
 };
@@ -256,10 +258,15 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             let static_toml = toml::to_string_pretty(&StaticProxyConfig::default())
                 .map_err(|e| CliError::Execution(e.to_string()))?;
 
-            std::fs::write(&bootstrap_path, bootstrap_toml)
-                .map_err(|e| CliError::Execution(format!("failed to write bootstrap.toml: {e}")))?;
-            std::fs::write(&config_path, static_toml)
-                .map_err(|e| CliError::Execution(format!("failed to write ossyra.toml: {e}")))?;
+            write_create_new(&bootstrap_path, bootstrap_toml.as_bytes()).map_err(|e| {
+                CliError::Execution(format!(
+                    "failed to create {}: {e}",
+                    bootstrap_path.display()
+                ))
+            })?;
+            write_create_new(&config_path, static_toml.as_bytes()).map_err(|e| {
+                CliError::Execution(format!("failed to create {}: {e}", config_path.display()))
+            })?;
 
             Ok(format!(
                 "Initialized safe defaults in {}\n  - {}\n  - {}",
@@ -362,87 +369,106 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             admin_url,
             token_env,
         } => {
+            const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+            const MAX_STATUS_BYTES: usize = 1024 * 1024;
+
             if let Some(uds_path) = socket {
-                let stream = UnixStream::connect(&uds_path)
-                    .await
-                    .map_err(|e| CliError::Execution(format!("UDS connect failed: {e}")))?;
-                let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let task = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let req = Request::builder()
-                    .method(Method::GET)
-                    .uri("/api/v1/status")
-                    .header("host", "localhost")
-                    .body(Full::new(Bytes::new()))
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let status = resp.status();
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?
-                    .to_bytes();
-                task.abort();
-                if !status.is_success() {
-                    return Err(CliError::Execution(format!(
-                        "admin returned HTTP {status}: {}",
-                        String::from_utf8_lossy(&bytes)
-                    )));
-                }
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                tokio::time::timeout(STATUS_TIMEOUT, async move {
+                    let stream = UnixStream::connect(&uds_path)
+                        .await
+                        .map_err(|e| CliError::Execution(format!("UDS connect failed: {e}")))?;
+                    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let task = tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/v1/status")
+                        .header("host", "localhost")
+                        .body(Full::new(Bytes::new()))
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let resp = sender
+                        .send_request(req)
+                        .await
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let status = resp.status();
+                    let bytes = Limited::new(resp.into_body(), MAX_STATUS_BYTES)
+                        .collect()
+                        .await
+                        .map_err(|e| CliError::Execution(format!("status response failed: {e}")))?
+                        .to_bytes();
+                    task.abort();
+                    if !status.is_success() {
+                        return Err(CliError::Execution(format!(
+                            "admin returned HTTP {status}: {}",
+                            String::from_utf8_lossy(&bytes)
+                        )));
+                    }
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .await
+                .map_err(|_| CliError::Execution("status request timed out".to_owned()))?
             } else if let Some(url) = admin_url {
                 let authority = url
                     .strip_prefix("http://")
-                    .unwrap_or(&url)
+                    .ok_or_else(|| {
+                        CliError::InvalidArgs(
+                            "--admin-url must start with http:// and target loopback".to_owned(),
+                        )
+                    })?
                     .trim_end_matches('/');
-                let stream = TcpStream::connect(authority)
-                    .await
-                    .map_err(|e| CliError::Execution(format!("HTTP connect failed: {e}")))?;
-                let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let task = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let mut builder = Request::builder()
-                    .method(Method::GET)
-                    .uri("/api/v1/status")
-                    .header("host", authority);
-                if let Some(var) = token_env {
-                    let tok = std::env::var(&var).map_err(|_| {
-                        CliError::Execution(format!("token env var '{var}' is not set"))
-                    })?;
-                    builder = builder.header("authorization", format!("Bearer {tok}"));
-                }
-                let req = builder
-                    .body(Full::new(Bytes::new()))
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?;
-                let status = resp.status();
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| CliError::Execution(e.to_string()))?
-                    .to_bytes();
-                task.abort();
-                if !status.is_success() {
-                    return Err(CliError::Execution(format!(
-                        "admin returned HTTP {status}: {}",
-                        String::from_utf8_lossy(&bytes)
-                    )));
-                }
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                validate_loopback_host(Some(authority)).map_err(|_| {
+                    CliError::InvalidArgs(format!(
+                        "--admin-url '{url}' must target loopback (localhost, 127.0.0.1, or [::1])"
+                    ))
+                })?;
+                let authority = authority.to_owned();
+                tokio::time::timeout(STATUS_TIMEOUT, async move {
+                    let stream = TcpStream::connect(&authority)
+                        .await
+                        .map_err(|e| CliError::Execution(format!("HTTP connect failed: {e}")))?;
+                    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let task = tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let mut builder = Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/v1/status")
+                        .header("host", &authority);
+                    if let Some(var) = token_env {
+                        let tok = std::env::var(&var).map_err(|_| {
+                            CliError::Execution(format!("token env var '{var}' is not set"))
+                        })?;
+                        builder = builder.header("authorization", format!("Bearer {tok}"));
+                    }
+                    let req = builder
+                        .body(Full::new(Bytes::new()))
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let resp = sender
+                        .send_request(req)
+                        .await
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    let status = resp.status();
+                    let bytes = Limited::new(resp.into_body(), MAX_STATUS_BYTES)
+                        .collect()
+                        .await
+                        .map_err(|e| CliError::Execution(format!("status response failed: {e}")))?
+                        .to_bytes();
+                    task.abort();
+                    if !status.is_success() {
+                        return Err(CliError::Execution(format!(
+                            "admin returned HTTP {status}: {}",
+                            String::from_utf8_lossy(&bytes)
+                        )));
+                    }
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .await
+                .map_err(|_| CliError::Execution("status request timed out".to_owned()))?
             } else {
                 Err(CliError::InvalidArgs(
                     "status requires --socket or --admin-url".to_owned(),
@@ -460,7 +486,30 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
     }
 }
 
+fn write_create_new(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
 async fn wait_for_shutdown_signal() {
-    // Pending until interrupted by OS signal or process termination.
-    std::future::pending::<()>().await;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
