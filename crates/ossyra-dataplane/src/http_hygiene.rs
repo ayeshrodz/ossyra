@@ -699,6 +699,41 @@ fn take_tail(mut vec: Vec<u8>, from: usize) -> Vec<u8> {
     }
 }
 
+/// Reads at most `max_take` bytes from `reader` into `out` without using `ReadBuf::take` +
+/// `out.advance` (which panics when `out`'s initialized cursor trails `limited`'s filled cursor).
+fn poll_read_capped<R: AsyncRead>(
+    reader: Pin<&mut R>,
+    cx: &mut Context<'_>,
+    out: &mut ReadBuf<'_>,
+    max_take: usize,
+) -> Poll<std::io::Result<usize>> {
+    let cap = out.remaining().min(max_take);
+    if cap == 0 {
+        return Poll::Ready(Ok(0));
+    }
+    if cap == out.remaining() {
+        let before = out.filled().len();
+        match reader.poll_read(cx, out) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(out.filled().len() - before)),
+        }
+    } else {
+        let mut tmp = [0u8; 8192];
+        let chunk_cap = cap.min(tmp.len());
+        let mut sub = ReadBuf::new(&mut tmp[..chunk_cap]);
+        match reader.poll_read(cx, &mut sub) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let n = sub.filled().len();
+                out.put_slice(sub.filled());
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+}
+
 fn find_delimiter(buf: &[u8], start_hint: usize, needle: &[u8]) -> Option<usize> {
     if buf.len() < needle.len() {
         return None;
@@ -895,14 +930,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                     }
 
                     let max_take = usize::try_from(*rem).unwrap_or(usize::MAX);
-                    let cap = out.remaining().min(max_take);
-                    let mut limited = out.take(cap);
-                    match Pin::new(&mut this.reader).poll_read(cx, &mut limited) {
+                    match poll_read_capped(Pin::new(&mut this.reader), cx, out, max_take) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = limited.filled().len();
-                            out.advance(n);
+                        Poll::Ready(Ok(n)) => {
                             *rem -= n as u64;
                             if *rem == 0 {
                                 this.enter_reading_head(Vec::new());
@@ -1019,17 +1050,13 @@ impl<IO: AsyncRead + Unpin> AsyncRead for StrictH1Io<IO> {
                             return Poll::Ready(Ok(()));
                         }
                         let max_take = usize::try_from(*rem).unwrap_or(usize::MAX);
-                        let cap = out.remaining().min(max_take);
-                        let mut limited = out.take(cap);
-                        match Pin::new(&mut this.reader).poll_read(cx, &mut limited) {
+                        match poll_read_capped(Pin::new(&mut this.reader), cx, out, max_take) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let n = limited.filled().len();
+                            Poll::Ready(Ok(n)) => {
                                 if n == 0 {
                                     return Poll::Ready(Err(this.fail(StatusCode::BAD_REQUEST)));
                                 }
-                                out.advance(n);
                                 *rem -= n as u64;
                                 return Poll::Ready(Ok(()));
                             }

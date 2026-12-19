@@ -1,11 +1,15 @@
 //! Deterministic hot-path request & security-policy evaluator (ADR-0003 §2.1).
 
 use ossyra_domain::{
-    AdvisoryAction, ApplicationId, HardEnforcementActionSpec, HttpMethod, NormalizedPath,
-    PathError, PathMatcher, PolicyCondition, PolicyScope, PolicyVersionId, RateLimitKey,
-    RateLimitOverflowPolicy, RouteId, SecurityPolicyId, Timestamp, UpstreamId,
+    AdvisoryAction, ApplicationId, HardEnforcementActionSpec, HttpMethod, MAX_BODY_INSPECT_BYTES,
+    NormalizedPath, PathError, PathMatcher, PolicyCondition, PolicyScope, PolicyVersionId,
+    RateLimitKey, RateLimitOverflowPolicy, RouteId, SecurityPolicyId, Timestamp, UpstreamId,
 };
 
+use crate::inspection::{
+    BodyInspectionAction, BodyInspectionPolicy, CompiledInspectionRule,
+    inspect_request_metadata_raw,
+};
 use crate::lifecycle::{host_matches_pattern, path_matches_prefix};
 use crate::provenance::CompiledAction;
 use crate::router::{CompiledRouteMatch, RouteLookupResult};
@@ -16,6 +20,7 @@ use crate::snapshot::{CompiledPolicy, CompiledRuntimeSnapshot};
 pub struct EvaluationRequest<'a> {
     pub host: &'a str,
     pub path: &'a NormalizedPath,
+    pub query: Option<&'a str>,
     pub method: &'a HttpMethod,
     pub headers: &'a [(&'a str, &'a str)],
     pub now: Timestamp,
@@ -86,6 +91,8 @@ pub enum EvaluationDecision {
         rewritten_path: NormalizedPath,
         rate_limits: Vec<AppliedRateLimit>,
         advisories: Vec<AppliedAdvisory>,
+        body_inspection_rules: Vec<BodyInspectionPolicy>,
+        max_body_inspect_bytes: usize,
     },
 }
 
@@ -98,6 +105,7 @@ pub fn evaluate(
     let host_lower = req.host.to_ascii_lowercase();
     let mut advisories = Vec::new();
     let mut rate_limits = Vec::new();
+    let mut body_inspection_rules = Vec::new();
 
     // Stage 2: Global Pre-Routing Gate.
     collect_advisories(
@@ -105,9 +113,16 @@ pub fn evaluate(
         &host_lower,
         req,
         &mut advisories,
+        &mut body_inspection_rules,
     );
 
     for policy in &snapshot.global_pinned_emergency {
+        if policy_has_body_inspection(policy) {
+            if policy_non_body_conditions_match(policy, &host_lower, req) {
+                push_deferred_body_policy(policy, &mut body_inspection_rules);
+            }
+            continue;
+        }
         if !policy_matches(policy, &host_lower, req) {
             continue;
         }
@@ -181,17 +196,49 @@ pub fn evaluate(
     let app_bucket = snapshot.app_policies.get(&matched_route.application_id);
 
     if let Some(bucket) = app_bucket {
-        collect_advisories(&bucket.advisories, &host_lower, req, &mut advisories);
+        collect_advisories(
+            &bucket.advisories,
+            &host_lower,
+            req,
+            &mut advisories,
+            &mut body_inspection_rules,
+        );
     }
     if let Some(bucket) = route_bucket {
-        collect_advisories(&bucket.advisories, &host_lower, req, &mut advisories);
+        collect_advisories(
+            &bucket.advisories,
+            &host_lower,
+            req,
+            &mut advisories,
+            &mut body_inspection_rules,
+        );
     }
 
     // Evaluate terminal access decisions most-specific scope first (first-match-wins).
+    // Policies containing `BoundedBodyPrefix` rules whose non-body conditions match are
+    // deferred into `body_inspection_rules` in exact scope + priority order.
     let winning_terminal = route_bucket
-        .and_then(|b| find_first_matching(&b.terminal, &host_lower, req))
-        .or_else(|| app_bucket.and_then(|b| find_first_matching(&b.terminal, &host_lower, req)))
-        .or_else(|| find_first_matching(&snapshot.global_terminal_policies, &host_lower, req));
+        .and_then(|b| {
+            find_first_matching_or_defer(&b.terminal, &host_lower, req, &mut body_inspection_rules)
+        })
+        .or_else(|| {
+            app_bucket.and_then(|b| {
+                find_first_matching_or_defer(
+                    &b.terminal,
+                    &host_lower,
+                    req,
+                    &mut body_inspection_rules,
+                )
+            })
+        })
+        .or_else(|| {
+            find_first_matching_or_defer(
+                &snapshot.global_terminal_policies,
+                &host_lower,
+                req,
+                &mut body_inspection_rules,
+            )
+        });
 
     let mut target_upstream_id = matched_route.upstream_id;
 
@@ -261,6 +308,14 @@ pub fn evaluate(
     };
 
     // Stage 6: Allowlisted UpstreamId Selection.
+    let max_body_inspect_bytes = body_inspection_rules
+        .iter()
+        .flat_map(|p| p.body_rules.iter())
+        .filter_map(CompiledInspectionRule::body_inspect_bytes)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_BODY_INSPECT_BYTES);
+
     EvaluationDecision::Forward {
         route_id: matched_route.route_id,
         application_id: matched_route.application_id,
@@ -268,6 +323,8 @@ pub fn evaluate(
         rewritten_path,
         rate_limits,
         advisories,
+        body_inspection_rules,
+        max_body_inspect_bytes,
     }
 }
 
@@ -322,14 +379,24 @@ fn apply_path_rewrite(
     }
 }
 
-fn find_first_matching<'a>(
+fn find_first_matching_or_defer<'a>(
     policies: &'a [CompiledPolicy],
     host_lower: &str,
     req: &EvaluationRequest<'_>,
+    deferred: &mut Vec<BodyInspectionPolicy>,
 ) -> Option<&'a CompiledPolicy> {
-    policies
-        .iter()
-        .find(|policy| policy_matches(policy, host_lower, req))
+    for policy in policies {
+        if policy_has_body_inspection(policy) {
+            if policy_non_body_conditions_match(policy, host_lower, req) {
+                push_deferred_body_policy(policy, deferred);
+            }
+            continue;
+        }
+        if policy_matches(policy, host_lower, req) {
+            return Some(policy);
+        }
+    }
+    None
 }
 
 fn collect_rate_limits(
@@ -372,8 +439,15 @@ fn collect_advisories(
     host_lower: &str,
     req: &EvaluationRequest<'_>,
     out: &mut Vec<AppliedAdvisory>,
+    deferred_body: &mut Vec<BodyInspectionPolicy>,
 ) {
     for policy in policies {
+        if policy_has_body_inspection(policy) {
+            if policy_non_body_conditions_match(policy, host_lower, req) {
+                push_deferred_body_policy(policy, deferred_body);
+            }
+            continue;
+        }
         if !policy_matches(policy, host_lower, req) {
             continue;
         }
@@ -388,15 +462,113 @@ fn collect_advisories(
     }
 }
 
-fn policy_matches(policy: &CompiledPolicy, host_lower: &str, req: &EvaluationRequest<'_>) -> bool {
+fn policy_time_window_active(policy: &CompiledPolicy, now: Timestamp) -> bool {
     if let Some(from) = policy.effective_from
-        && req.now < from
+        && now < from
     {
         return false;
     }
     if let Some(until) = policy.expires_at
-        && req.now >= until
+        && now >= until
     {
+        return false;
+    }
+    true
+}
+
+fn condition_has_body_inspection(cond: &PolicyCondition) -> bool {
+    match cond {
+        PolicyCondition::All(inner) | PolicyCondition::Any(inner) => {
+            inner.iter().any(condition_has_body_inspection)
+        }
+        PolicyCondition::Not(inner) => condition_has_body_inspection(inner),
+        PolicyCondition::Inspect(rule) => rule.body_inspect_bytes().is_some(),
+        _ => false,
+    }
+}
+
+fn policy_has_body_inspection(policy: &CompiledPolicy) -> bool {
+    policy.conditions.iter().any(condition_has_body_inspection)
+}
+
+fn collect_body_rules(cond: &PolicyCondition, out: &mut Vec<CompiledInspectionRule>) {
+    match cond {
+        PolicyCondition::All(inner) | PolicyCondition::Any(inner) => {
+            for c in inner {
+                collect_body_rules(c, out);
+            }
+        }
+        PolicyCondition::Not(inner) => collect_body_rules(inner, out),
+        PolicyCondition::Inspect(rule) if rule.body_inspect_bytes().is_some() => {
+            if let Ok(compiled) = CompiledInspectionRule::compile(rule.clone()) {
+                out.push(compiled);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn policy_non_body_conditions_match(
+    policy: &CompiledPolicy,
+    host_lower: &str,
+    req: &EvaluationRequest<'_>,
+) -> bool {
+    if !policy_time_window_active(policy, req.now) {
+        return false;
+    }
+    policy
+        .conditions
+        .iter()
+        .filter(|cond| !condition_has_body_inspection(cond))
+        .all(|cond| eval_condition(cond, host_lower, req))
+}
+
+fn push_deferred_body_policy(policy: &CompiledPolicy, out: &mut Vec<BodyInspectionPolicy>) {
+    let mut body_rules = Vec::new();
+    for cond in &policy.conditions {
+        collect_body_rules(cond, &mut body_rules);
+    }
+    if body_rules.is_empty() {
+        return;
+    }
+    let action = match &policy.action {
+        CompiledAction::Advisory(adv) => BodyInspectionAction::Advisory(adv.clone()),
+        CompiledAction::Enforced(enforced) => match enforced.action() {
+            HardEnforcementActionSpec::Deny {
+                status_code,
+                reason_code,
+                pinned_emergency,
+            } => BodyInspectionAction::Deny {
+                status_code: *status_code,
+                reason_code: reason_code.clone(),
+                pinned_emergency: *pinned_emergency,
+            },
+            HardEnforcementActionSpec::TemporaryRestriction {
+                duration_secs,
+                reason_code,
+                pinned_emergency,
+            } => BodyInspectionAction::TemporaryRestriction {
+                duration_secs: *duration_secs,
+                reason_code: reason_code.clone(),
+                pinned_emergency: *pinned_emergency,
+            },
+            HardEnforcementActionSpec::Allow
+            | HardEnforcementActionSpec::RateLimit { .. }
+            | HardEnforcementActionSpec::RerouteToPool { .. } => return,
+        },
+    };
+    out.push(BodyInspectionPolicy {
+        policy_id: policy.policy_id,
+        version_id: policy.version_id,
+        scope: policy.scope.clone(),
+        priority: policy.priority,
+        body_rules,
+        action,
+    });
+}
+
+fn policy_matches(policy: &CompiledPolicy, host_lower: &str, req: &EvaluationRequest<'_>) -> bool {
+    if !policy_time_window_active(policy, req.now) {
         return false;
     }
     policy
@@ -422,5 +594,8 @@ fn eval_condition(cond: &PolicyCondition, host_lower: &str, req: &EvaluationRequ
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value),
+        PolicyCondition::Inspect(rule) => {
+            inspect_request_metadata_raw(rule, req.path.as_str(), req.query, req.headers)
+        }
     }
 }
