@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - 2026-12-23
+
+First release candidate.
+
 ### Added
 
 - HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, load balancing, passive health tracking
