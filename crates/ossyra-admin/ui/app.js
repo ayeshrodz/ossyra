@@ -106,6 +106,7 @@ async function refresh() {
       card("security events", status.telemetry_ingested.security_events_persisted),
       card("open connections", status.active_connections),
       card("routes", status.inventory.routes),
+      card("healthy backends", `${status.upstream_health.reduce((n, u) => n + u.healthy_targets, 0)} of ${status.upstream_health.reduce((n, u) => n + u.total_targets, 0)}`),
       card("config version", status.snapshot_generation),
     );
     fill("policies", policies.map((p) => {

@@ -1,6 +1,7 @@
 //! Production edge reverse-proxy server wiring `SnapshotReader`, `ossyra-policy`, `RateLimiter`,
 //! `UpstreamPoolManager`, `UpstreamTransportPool`, and non-blocking `TelemetryEmitter`.
 
+use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinSet;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -232,6 +234,7 @@ impl DataPlaneServer {
         let loop_force_cancel = force_cancel.clone();
         let accept_tracker = tracker.clone();
 
+        tracker.spawn(probe_upstreams(Arc::clone(&shared), accept_cancel.clone()));
         tracker.spawn(async move {
             loop {
                 tokio::select! {
@@ -341,6 +344,68 @@ impl DataPlaneServer {
             graceful_rx: Some(graceful_rx),
             tracker,
         })
+    }
+}
+
+/// Probes every configured target on its own interval until the listener stops accepting.
+async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
+    let mut next_due: HashMap<UpstreamId, Instant> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let snapshot = state.snapshots.load();
+        next_due.retain(|id, _| snapshot.upstreams.contains_key(id));
+        state
+            .metrics
+            .retain_upstream_health(|id| snapshot.upstreams.keys().any(|k| k.to_string() == id));
+
+        let now = Instant::now();
+        let mut probes = JoinSet::new();
+        for upstream in snapshot.upstreams.values() {
+            let check = &upstream.health_check;
+            // An interval of zero turns active checks off.
+            if check.interval_ms == 0 || next_due.get(&upstream.id).is_some_and(|due| now < *due) {
+                continue;
+            }
+            next_due.insert(
+                upstream.id,
+                now + Duration::from_millis(check.interval_ms.max(100)),
+            );
+            for index in 0..upstream.targets.len() {
+                let state = Arc::clone(&state);
+                let upstream = upstream.clone();
+                probes.spawn(async move {
+                    let limit = Duration::from_millis(upstream.health_check.timeout_ms.max(1));
+                    let ok = state
+                        .transport_pool
+                        .probe(&upstream, &upstream.targets[index], limit)
+                        .await;
+                    state.pool_mgr.record_probe(&upstream, index, ok);
+                });
+            }
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = async { while probes.join_next().await.is_some() {} } => {}
+        }
+
+        for upstream in snapshot.upstreams.values() {
+            if upstream.health_check.interval_ms == 0 {
+                continue;
+            }
+            let health = state
+                .pool_mgr
+                .health_snapshot(upstream, Instant::now(), now_timestamp());
+            state.metrics.set_upstream_health(
+                upstream.id.to_string(),
+                health.healthy_targets,
+                health.total_targets,
+            );
+        }
     }
 }
 

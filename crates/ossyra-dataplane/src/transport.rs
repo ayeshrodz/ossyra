@@ -695,6 +695,46 @@ impl UpstreamTransportPool {
         Ok(Arc::clone(entry))
     }
 
+    /// Opens and drops a TCP connection to `target`, applying the same D-01 SSRF checks and DNS
+    /// validation as proxied requests. A blocked target counts as unhealthy and is never dialled.
+    pub async fn probe(
+        &self,
+        upstream: &Upstream,
+        target: &UpstreamTarget,
+        limit: Duration,
+    ) -> bool {
+        let attempt = async {
+            let addrs: Vec<SocketAddr> = match &target.host {
+                UpstreamHost::LiteralIp(ip) => validate_literal_target(
+                    SocketAddr::new(*ip, target.port),
+                    &upstream.origin,
+                    &self.ssrf_policy,
+                )
+                .map(|a| vec![a])
+                .ok()?,
+                UpstreamHost::Hostname(host) => {
+                    let ips = self.resolver.resolve(host).await.ok()?;
+                    validate_dns_resolved_ips(host, &ips, target.port, &self.ssrf_policy)
+                        .ok()?
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, target.port))
+                        .collect()
+                }
+            };
+            for addr in addrs {
+                if TcpStream::connect(addr).await.is_ok() {
+                    return Some(());
+                }
+            }
+            None
+        };
+        tokio::time::timeout(limit, attempt)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     /// Prunes cached transport pools not present in `active_keys` (`(UpstreamId, config_digest)`).
     pub fn prune_inactive(
         &self,
