@@ -17,8 +17,8 @@ pub use evaluator::{
 };
 pub use inspection::{
     BodyInspectionAction, BodyInspectionOutcome, BodyInspectionPolicy, CompiledBodyCondition,
-    CompiledInspectionRule, evaluate_body_inspection_policies, inspect_body_prefix,
-    inspect_request_metadata,
+    CompiledInspectionRule, evaluate_body_inspection_policies,
+    evaluate_form_body_inspection_policies, inspect_body_prefix, inspect_request_metadata,
 };
 pub use lifecycle::{
     PolicyConflictError, PolicyLifecycleError, TransitionContext, detect_same_scope_conflicts,

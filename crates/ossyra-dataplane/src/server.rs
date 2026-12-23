@@ -29,6 +29,7 @@ use ossyra_domain::{
 use ossyra_policy::{
     AppliedAdvisory, AppliedRateLimit, BodyInspectionOutcome, EvaluationDecision,
     EvaluationRequest, SnapshotReader, evaluate, evaluate_body_inspection_policies,
+    evaluate_form_body_inspection_policies,
 };
 use ossyra_telemetry::{
     DataPlaneHealthView, PolicyDecisionAction, RedactionRules, SecurityEvent, TelemetryEmitter,
@@ -546,11 +547,17 @@ async fn handle_request(
 
     // Snapshot raw header bytes (preserving obs-text >= 0x80 so policy inspection & rate limits
     // can never be bypassed by appending non-UTF8 bytes).
-    let header_pairs: Vec<(String, Vec<u8>)> = req
+    let mut header_pairs: Vec<(String, Vec<u8>)> = req
         .headers()
         .iter()
         .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
         .collect();
+    // HTTP/2 carries the host in `:authority`; rules on `Host` must see it too.
+    if !req.headers().contains_key(header::HOST)
+        && let Some(authority) = req.uri().authority()
+    {
+        header_pairs.push(("host".to_owned(), authority.as_str().as_bytes().to_vec()));
+    }
     let header_refs: Vec<(&str, &[u8])> = header_pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_slice()))
@@ -801,19 +808,68 @@ async fn handle_request(
                 rate_limited_response(retry_after, downstream_version)
             } else {
                 let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
+                let req_is_form = req
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("application/x-www-form-urlencoded")
+                    });
+                let is_compressed = req
+                    .headers()
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
                 let boxed_req =
                     req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
 
+                let is_form = req_is_form;
                 let inspected_req = if !body_inspection_rules.is_empty()
                     && max_body_inspect_bytes > 0
+                    && is_compressed
+                    && !boxed_req.body().is_end_stream()
                 {
+                    state
+                        .metrics
+                        .record_policy_decision(PolicyDecisionAction::Deny);
+                    let _ = state.telemetry.try_emit_security(SecurityEvent {
+                        id: SecurityEventId::new(),
+                        timestamp: now_ts,
+                        category: SecurityEventCategory::PolicyViolation,
+                        severity: Severity::Medium,
+                        provenance: Provenance::Declared,
+                        listener_id: Some(state.listener_id),
+                        application_id: Some(application_id),
+                        route_id: Some(route_id),
+                        policy_id: None,
+                        policy_version_id: None,
+                        action: "deny".to_owned(),
+                        reason: "uninspectable-content-encoding".to_owned(),
+                        path: Some(redacted_path.clone()),
+                        snapshot_generation: snapshot_gen,
+                    });
+                    Err(reject_response(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        downstream_version,
+                    ))
+                } else if !body_inspection_rules.is_empty() && max_body_inspect_bytes > 0 {
                     let inspect_cap = max_body_inspect_bytes.min(MAX_BODY_INSPECT_BYTES);
-                    match peek_bounded_body_prefix(boxed_req, inspect_cap).await {
+                    match tokio::time::timeout(
+                        body_stall,
+                        peek_bounded_body_prefix(boxed_req, inspect_cap),
+                    )
+                    .await
+                    .unwrap_or(Err(BodyPeekError::ClientTimeout))
+                    {
                         Ok((prefix_bytes, replayed_req)) => {
-                            match evaluate_body_inspection_policies(
-                                &body_inspection_rules,
-                                &prefix_bytes,
-                            ) {
+                            let evaluate_body = if is_form {
+                                evaluate_form_body_inspection_policies
+                            } else {
+                                evaluate_body_inspection_policies
+                            };
+                            match evaluate_body(&body_inspection_rules, &prefix_bytes) {
                                 BodyInspectionOutcome::Allow { advisories } => {
                                     emit_body_advisories(
                                         &state,
@@ -1093,8 +1149,8 @@ async fn forward_to_upstream(
     }
 }
 
-/// Hard cap on the number of frames read during bounded body-prefix peeking to prevent
-/// zero-length or 1-byte frame amplification DoS.
+/// Hard cap on empty frames read during bounded body-prefix peeking. Data frames are bounded by
+/// their bytes.
 const MAX_PREFIX_PEEK_FRAMES: usize = 1024;
 
 fn maybe_prune_for_generation(state: &SharedState, snapshot_gen: u64) {
@@ -1183,27 +1239,32 @@ async fn peek_bounded_body_prefix(
     let cap = max_inspect_bytes.min(MAX_BODY_INSPECT_BYTES);
     let (parts, mut body) = req.into_parts();
     let mut inspect_buf = Vec::with_capacity(cap.min(4096));
-    let mut buffered = VecDeque::new();
-    let mut frames_read = 0usize;
+    // Data is copied into one buffer, so many tiny frames cost no more than their bytes.
+    let mut data_buf = Vec::with_capacity(cap.min(4096));
+    let mut other_frames = VecDeque::new();
+    let mut empty_frames = 0usize;
     let mut reached_eof = false;
 
     while inspect_buf.len() < cap {
         match body.frame().await {
-            Some(Ok(frame)) => {
-                frames_read += 1;
-                if frames_read > MAX_PREFIX_PEEK_FRAMES {
-                    return Err(BodyPeekError::ClientReadError);
-                }
-                if let Some(data) = frame.data_ref() {
-                    if data.is_empty() {
-                        continue;
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) if data.is_empty() => {
+                    empty_frames += 1;
+                    if empty_frames > MAX_PREFIX_PEEK_FRAMES {
+                        return Err(BodyPeekError::ClientReadError);
                     }
-                    let remaining = cap - inspect_buf.len();
-                    let take = remaining.min(data.len());
-                    inspect_buf.extend_from_slice(&data[..take]);
                 }
-                buffered.push_back(frame);
-            }
+                Ok(data) => {
+                    let take = (cap - inspect_buf.len()).min(data.len());
+                    inspect_buf.extend_from_slice(&data[..take]);
+                    data_buf.extend_from_slice(&data);
+                }
+                Err(trailers) => {
+                    other_frames.push_back(trailers);
+                    reached_eof = true;
+                    break;
+                }
+            },
             Some(Err(err)) => {
                 if err.downcast_ref::<BodyIdleTimeoutError>().is_some() {
                     return Err(BodyPeekError::ClientTimeout);
@@ -1217,6 +1278,11 @@ async fn peek_bounded_body_prefix(
         }
     }
 
+    let mut buffered = VecDeque::new();
+    if !data_buf.is_empty() {
+        buffered.push_back(Frame::data(Bytes::from(data_buf)));
+    }
+    buffered.append(&mut other_frames);
     let replayed = PrefixReplayBody {
         buffered,
         rest: (!reached_eof).then_some(body),

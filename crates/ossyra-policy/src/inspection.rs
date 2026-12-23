@@ -101,16 +101,9 @@ fn match_bytes(rule: &CompiledInspectionRule, haystack: &[u8]) -> bool {
     }
 }
 
-/// Tests a query string as sent and as an application would decode it (`%XX` and `+` as space),
-/// so encoding alone cannot dodge a rule. Malformed escapes are kept literally.
-fn raw_or_decoded(query: &str, matches: impl Fn(&[u8]) -> bool) -> bool {
-    let raw = query.as_bytes();
-    if matches(raw) {
-        return true;
-    }
-    if !raw.iter().any(|&b| b == b'%' || b == b'+') {
-        return false;
-    }
+/// Decodes `%XX` once, and `+` as space where the input is form encoded. Malformed escapes are
+/// kept literally.
+fn percent_decode(raw: &[u8], plus_is_space: bool) -> Vec<u8> {
     let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
     let mut decoded = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -121,12 +114,23 @@ fn raw_or_decoded(query: &str, matches: impl Fn(&[u8]) -> bool) -> bool {
                 i += 3;
                 continue;
             }
-            (b'+', _, _) => decoded.push(b' '),
+            (b'+', _, _) if plus_is_space => decoded.push(b' '),
             (byte, _, _) => decoded.push(byte),
         }
         i += 1;
     }
-    matches(&decoded)
+    decoded
+}
+
+/// Tests input as sent and as an application would decode it, so encoding alone cannot dodge a
+/// rule.
+fn raw_or_decoded(input: &str, plus_is_space: bool, matches: impl Fn(&[u8]) -> bool) -> bool {
+    let raw = input.as_bytes();
+    matches(raw)
+        || (raw
+            .iter()
+            .any(|&b| b == b'%' || (plus_is_space && b == b'+'))
+            && matches(&percent_decode(raw, plus_is_space)))
 }
 
 /// Evaluates a metadata [`CompiledInspectionRule`] (`HeaderValue`, `QueryString`, or `Path`)
@@ -143,9 +147,9 @@ pub fn inspect_request_metadata(
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes(rule, v)),
         InspectionTarget::QueryString => {
-            query.is_some_and(|q| raw_or_decoded(q, |b| match_bytes(rule, b)))
+            query.is_some_and(|q| raw_or_decoded(q, true, |b| match_bytes(rule, b)))
         }
-        InspectionTarget::Path => match_bytes(rule, path.as_bytes()),
+        InspectionTarget::Path => raw_or_decoded(path, false, |b| match_bytes(rule, b)),
         InspectionTarget::BoundedBodyPrefix { .. } => false,
     }
 }
@@ -163,9 +167,11 @@ pub(crate) fn inspect_request_metadata_raw(
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes_raw(&rule.matcher, v)),
         InspectionTarget::QueryString => {
-            query.is_some_and(|q| raw_or_decoded(q, |b| match_bytes_raw(&rule.matcher, b)))
+            query.is_some_and(|q| raw_or_decoded(q, true, |b| match_bytes_raw(&rule.matcher, b)))
         }
-        InspectionTarget::Path => match_bytes_raw(&rule.matcher, path.as_bytes()),
+        InspectionTarget::Path => {
+            raw_or_decoded(path, false, |b| match_bytes_raw(&rule.matcher, b))
+        }
         InspectionTarget::BoundedBodyPrefix { .. } => false,
     }
 }
@@ -352,11 +358,31 @@ pub fn evaluate_body_inspection_policies(
     policies: &[BodyInspectionPolicy],
     prefix: &[u8],
 ) -> BodyInspectionOutcome {
+    evaluate_body_views(policies, &[prefix])
+}
+
+/// As [`evaluate_body_inspection_policies`] for an `application/x-www-form-urlencoded` body: a
+/// rule matches if it matches the bytes as sent or as the application would decode them.
+#[must_use]
+pub fn evaluate_form_body_inspection_policies(
+    policies: &[BodyInspectionPolicy],
+    prefix: &[u8],
+) -> BodyInspectionOutcome {
+    evaluate_body_views(policies, &[prefix, &percent_decode(prefix, true)])
+}
+
+fn evaluate_body_views(
+    policies: &[BodyInspectionPolicy],
+    views: &[&[u8]],
+) -> BodyInspectionOutcome {
     let mut advisories = Vec::new();
     let mut winning_enforcement: Option<&BodyInspectionPolicy> = None;
 
     for policy in policies {
-        if !policy.body_condition.evaluate(prefix) {
+        if !views
+            .iter()
+            .any(|view| policy.body_condition.evaluate(view))
+        {
             continue;
         }
         match &policy.action {
