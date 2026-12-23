@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 ## [Unreleased]
 
+### Added
+
+- Active upstream health checks over TCP, reported in status, the console and metrics. They are on
+  by default, every 10 seconds; a backend that refuses connections is taken out of rotation. Set
+  `interval_ms = 0` to turn them off.
+
 ## [0.1.0-rc.1] - 2026-12-23
 
 First release candidate.

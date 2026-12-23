@@ -1,6 +1,7 @@
 //! Production edge reverse-proxy server wiring `SnapshotReader`, `ossyra-policy`, `RateLimiter`,
 //! `UpstreamPoolManager`, `UpstreamTransportPool`, and non-blocking `TelemetryEmitter`.
 
+use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinSet;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -24,7 +26,7 @@ use ossyra_domain::{
     AdvisoryAction, ApplicationId, ForwardedHeaderStrategy, HttpMethod, ListenerId, ListenerLimits,
     ListenerTimeouts, MAX_BODY_INSPECT_BYTES, NormalizedPath, PolicyScope, PolicyVersionId,
     Provenance, RouteId, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
-    UpstreamId,
+    Upstream, UpstreamId,
 };
 use ossyra_policy::{
     AppliedAdvisory, AppliedRateLimit, BodyInspectionAction, BodyInspectionOutcome,
@@ -232,6 +234,7 @@ impl DataPlaneServer {
         let loop_force_cancel = force_cancel.clone();
         let accept_tracker = tracker.clone();
 
+        tracker.spawn(probe_upstreams(Arc::clone(&shared), accept_cancel.clone()));
         tracker.spawn(async move {
             loop {
                 tokio::select! {
@@ -345,6 +348,84 @@ impl DataPlaneServer {
             tracker,
         })
     }
+}
+
+/// Probes every configured target on its own interval until the listener stops accepting.
+/// Probes run independently, so a slow target delays nothing but itself.
+async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
+    let mut next_due: HashMap<UpstreamId, Instant> = HashMap::new();
+    let mut in_flight: HashSet<(UpstreamId, usize)> = HashSet::new();
+    let mut probes: JoinSet<(UpstreamId, usize)> = JoinSet::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            Some(done) = probes.join_next() => {
+                if let Ok(key) = done {
+                    in_flight.remove(&key);
+                }
+                continue;
+            }
+            _ = tick.tick() => {}
+        }
+        let snapshot = state.snapshots.load();
+        next_due.retain(|id, _| snapshot.upstreams.contains_key(id));
+        state.metrics.retain_upstream_health(|id| {
+            snapshot
+                .upstreams
+                .values()
+                .any(|u| u.health_check.interval_ms != 0 && u.id.to_string() == id)
+        });
+
+        let now = Instant::now();
+        for upstream in snapshot.upstreams.values() {
+            let check = &upstream.health_check;
+            // An interval of zero turns active checks off.
+            if check.interval_ms == 0 {
+                state.pool_mgr.clear_probes(upstream.id);
+                next_due.remove(&upstream.id);
+                continue;
+            }
+            if next_due.get(&upstream.id).is_some_and(|due| now < *due) {
+                continue;
+            }
+            next_due.insert(
+                upstream.id,
+                now + Duration::from_millis(check.interval_ms.max(100)),
+            );
+            for index in 0..upstream.targets.len() {
+                let key = (upstream.id, index);
+                // A target still being probed is not probed again.
+                if !in_flight.insert(key) {
+                    continue;
+                }
+                let state = Arc::clone(&state);
+                let upstream = upstream.clone();
+                probes.spawn(async move {
+                    probe_one(&state, &upstream, index).await;
+                    key
+                });
+            }
+        }
+    }
+}
+
+async fn probe_one(state: &SharedState, upstream: &Upstream, index: usize) {
+    let limit = Duration::from_millis(upstream.health_check.timeout_ms.max(1));
+    let ok = state
+        .transport_pool
+        .probe(upstream, &upstream.targets[index], limit)
+        .await;
+    state.pool_mgr.record_probe(upstream, index, ok);
+    let health = state
+        .pool_mgr
+        .health_snapshot(upstream, Instant::now(), now_timestamp());
+    state.metrics.set_upstream_health(
+        upstream.id.to_string(),
+        health.healthy_targets,
+        health.total_targets,
+    );
 }
 
 struct ConnectionMetricGuard(Arc<TelemetryMetrics>);

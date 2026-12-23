@@ -41,6 +41,9 @@ impl Drop for TargetLease {
 struct TargetHealth {
     consecutive_failures: u32,
     open_until: Option<Instant>,
+    /// Set by active health probes; independent of the passive circuit breaker.
+    probed_down: bool,
+    probe_streak: u32,
     in_flight: Arc<AtomicUsize>,
 }
 
@@ -49,6 +52,8 @@ impl Default for TargetHealth {
         Self {
             consecutive_failures: 0,
             open_until: None,
+            probed_down: false,
+            probe_streak: 0,
             in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -56,7 +61,7 @@ impl Default for TargetHealth {
 
 impl TargetHealth {
     fn is_available(&self, now: Instant) -> bool {
-        self.open_until.is_none_or(|until| now >= until)
+        !self.probed_down && self.open_until.is_none_or(|until| now >= until)
     }
 }
 
@@ -211,6 +216,49 @@ impl UpstreamPoolManager {
         }
     }
 
+    /// Records an active probe result. A target changes state only after
+    /// `unhealthy_threshold` failures or `healthy_threshold` successes in a row.
+    pub fn record_probe(&self, upstream: &Upstream, target_index: usize, ok: bool) {
+        let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
+        let state = guard
+            .entry(upstream.id)
+            .or_insert_with(|| UpstreamState::new(&upstream.targets));
+        state.ensure_targets(&upstream.targets);
+
+        let Some(t) = state.targets.get_mut(target_index) else {
+            return;
+        };
+        if ok != t.probed_down {
+            t.probe_streak = 0;
+            return;
+        }
+        t.probe_streak = t.probe_streak.saturating_add(1);
+        let needed = if ok {
+            upstream.health_check.healthy_threshold
+        } else {
+            upstream.health_check.unhealthy_threshold
+        };
+        if t.probe_streak >= needed.max(1) {
+            t.probed_down = !ok;
+            t.probe_streak = 0;
+            if ok {
+                t.consecutive_failures = 0;
+                t.open_until = None;
+            }
+        }
+    }
+
+    /// Forgets probe results, so turning checks off cannot leave a target marked down.
+    pub fn clear_probes(&self, upstream_id: UpstreamId) {
+        let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
+        if let Some(state) = guard.get_mut(&upstream_id) {
+            for target in &mut state.targets {
+                target.probed_down = false;
+                target.probe_streak = 0;
+            }
+        }
+    }
+
     /// Prunes circuit-breaker and round-robin state for upstreams not in `active_upstreams`.
     pub fn prune_inactive(
         &self,
@@ -266,9 +314,8 @@ mod tests {
     };
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[test]
-    fn circuit_breaker_opens_on_failures_and_recovers_after_open_duration() {
-        let up = Upstream {
+    fn sample_upstream() -> Upstream {
+        Upstream {
             id: UpstreamId::new(),
             name: "svc".to_owned(),
             targets: vec![UpstreamTarget {
@@ -293,7 +340,47 @@ mod tests {
                 source_path: "ossyra.toml".to_owned(),
             },
             provenance: Provenance::Declared,
+        }
+    }
+
+    #[test]
+    fn probes_change_state_only_after_the_configured_streak() {
+        let mgr = UpstreamPoolManager::new();
+        let up = sample_upstream();
+        let now = Instant::now();
+        let healthy = |mgr: &UpstreamPoolManager| {
+            mgr.health_snapshot(&up, now, Timestamp::from_epoch_millis(0))
+                .healthy_targets
         };
+        let all = up.targets.len();
+
+        mgr.record_probe(&up, 0, false);
+        mgr.record_probe(&up, 0, false);
+        mgr.record_probe(&up, 0, true);
+        mgr.record_probe(&up, 0, false);
+        mgr.record_probe(&up, 0, false);
+        assert_eq!(healthy(&mgr), all, "an interrupted streak must not count");
+        mgr.record_probe(&up, 0, false);
+        assert_eq!(healthy(&mgr), all - 1);
+        mgr.record_probe(&up, 0, true);
+        assert_eq!(healthy(&mgr), all - 1);
+        mgr.record_probe(&up, 0, true);
+        assert_eq!(healthy(&mgr), all);
+
+        for _ in 0..3 {
+            mgr.record_probe(&up, 0, false);
+        }
+        mgr.clear_probes(up.id);
+        assert_eq!(
+            healthy(&mgr),
+            all,
+            "disabled checks must not keep a target down"
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_opens_on_failures_and_recovers_after_open_duration() {
+        let up = sample_upstream();
 
         let mgr = UpstreamPoolManager::new();
         let t0 = Instant::now();

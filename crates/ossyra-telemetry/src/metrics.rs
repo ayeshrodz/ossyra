@@ -1,7 +1,9 @@
 //! Lock-free atomic metrics, Prometheus text exposition, and read-only data-plane health view.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ossyra_domain::{HttpMethod, TelemetryDropSummary};
@@ -249,6 +251,8 @@ pub struct TelemetryMetrics {
     rate_limit_rejections: [AtomicU64; RateLimitScope::ALL.len()],
     active_connections: AtomicU64,
     snapshot_generation: AtomicU64,
+    /// Upstream id to (healthy, total) targets, written by the health prober.
+    upstream_health: Mutex<BTreeMap<String, (usize, usize)>>,
     drop_counters: Arc<TelemetryDropCounters>,
 }
 
@@ -269,6 +273,7 @@ impl TelemetryMetrics {
             rate_limit_rejections: std::array::from_fn(|_| AtomicU64::new(0)),
             active_connections: AtomicU64::new(0),
             snapshot_generation: AtomicU64::new(0),
+            upstream_health: Mutex::default(),
             drop_counters,
         }
     }
@@ -348,6 +353,29 @@ impl TelemetryMetrics {
     #[must_use]
     pub fn drop_counters(&self) -> &Arc<TelemetryDropCounters> {
         &self.drop_counters
+    }
+
+    /// Records the latest (healthy, total) target counts for one upstream.
+    pub fn set_upstream_health(&self, upstream: String, healthy: usize, total: usize) {
+        if let Ok(mut map) = self.upstream_health.lock() {
+            map.insert(upstream, (healthy, total));
+        }
+    }
+
+    /// Drops upstreams that are no longer configured.
+    pub fn retain_upstream_health(&self, keep: impl Fn(&str) -> bool) {
+        if let Ok(mut map) = self.upstream_health.lock() {
+            map.retain(|id, _| keep(id));
+        }
+    }
+
+    /// Returns (upstream id, healthy targets, total targets) for every probed upstream.
+    #[must_use]
+    pub fn upstream_health(&self) -> Vec<(String, usize, usize)> {
+        self.upstream_health.lock().map_or_else(
+            |_| Vec::new(),
+            |map| map.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect(),
+        )
     }
 
     /// Renders all metrics in Prometheus text exposition format (version 0.0.4).
@@ -462,6 +490,18 @@ impl TelemetryMetrics {
             self.snapshot_generation()
         );
 
+        let _ = writeln!(
+            out,
+            "# HELP ossyra_upstream_healthy_targets Upstream targets currently passing health checks."
+        );
+        let _ = writeln!(out, "# TYPE ossyra_upstream_healthy_targets gauge");
+        for (upstream, healthy, _) in self.upstream_health() {
+            let _ = writeln!(
+                out,
+                "ossyra_upstream_healthy_targets{{upstream=\"{upstream}\"}} {healthy}"
+            );
+        }
+
         out
     }
 }
@@ -498,6 +538,12 @@ impl DataPlaneHealthView {
     /// Updates the active snapshot generation atomically.
     pub fn set_snapshot_generation(&self, generation: u64) {
         self.metrics.set_snapshot_generation(generation);
+    }
+
+    /// Returns (upstream id, healthy targets, total targets) for every probed upstream.
+    #[must_use]
+    pub fn upstream_health(&self) -> Vec<(String, usize, usize)> {
+        self.metrics.upstream_health()
     }
 
     /// Returns the current count of active client connections.

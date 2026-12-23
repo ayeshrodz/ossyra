@@ -59,7 +59,7 @@ The starter listener speaks HTTP/1.1. To also offer HTTP/2 over TLS, set
 ## What works
 
 - HTTP/1.1 and HTTP/2 reverse proxying, TLS termination, round-robin and weighted load balancing,
-  passive health tracking and circuit breaking.
+  active (TCP connect) and passive health checks, and circuit breaking.
 - Blocking rules on path, query string, headers or the first 64 KiB of the body, applied without a
   restart and removable at any time.
 - Rate limiting, protection against request smuggling and server-side request forgery.
@@ -69,7 +69,7 @@ The starter listener speaks HTTP/1.1. To also offer HTTP/2 over TLS, set
 
 - No cap on concurrent connections, and idle HTTP/2 connections are not timed out, so a client
   that keeps opening connections can deny service while it does.
-- No active health checks: an upstream is only marked unhealthy after real requests fail.
+- Health checks only open a TCP connection; they do not request an HTTP path.
 - No automatic canary rollback or incident grouping.
 - OpenAPI import and drift detection exist as a library, not yet in the console or API.
 - While a rule blocks on the body, compressed request bodies are refused (HTTP 415) on the routes

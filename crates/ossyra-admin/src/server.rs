@@ -467,6 +467,14 @@ async fn handle_admin_request(
                         head_hash: st.audit_chain.head_hash.map(|h| h.to_string()),
                         verified: true,
                     },
+                    "upstream_health": state.control_plane.health_view().upstream_health()
+                        .into_iter()
+                        .map(|(upstream_id, healthy, total)| serde_json::json!({
+                            "upstream_id": upstream_id,
+                            "healthy_targets": healthy,
+                            "total_targets": total,
+                        }))
+                        .collect::<Vec<_>>(),
                     "inventory": {
                         "applications": st.inventory.applications,
                         "routes": st.inventory.routes,
