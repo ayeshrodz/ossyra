@@ -46,7 +46,7 @@ time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = "0.8"
+toml = "1.2"
 tower-service = "0.3"
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v7"] }
