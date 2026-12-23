@@ -635,3 +635,137 @@ async fn body_inspection_deny_does_not_charge_route_rate_limit_bucket() {
     handle.shutdown().await;
     upstream.shutdown().await;
 }
+
+/// Encodings an application would undo must not let a request slip past a deny rule.
+#[tokio::test]
+async fn deny_rules_cannot_be_dodged_by_encoding_or_small_chunks() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .unwrap();
+    let listener_id = ListenerId::new();
+    let up = make_http_upstream("backend", upstream.addr());
+    let app = make_app("api", "inspect.ossyra.test", up.id);
+    let route = make_route(app.id, up.id, "/", &[HttpMethod::Get, HttpMethod::Post]);
+    let deny = |target, pattern: &str| {
+        make_policy(
+            PolicyScope::Route(route.id),
+            100,
+            Provenance::Declared,
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "blocked".to_owned(),
+                pinned_emergency: false,
+            }),
+            vec![PolicyCondition::Inspect(InspectionRule {
+                target,
+                matcher: InspectionMatcher::ContainsAsciiCaseInsensitive(pattern.to_owned()),
+            })],
+        )
+    };
+    let policies = vec![
+        deny(InspectionTarget::Path, "admin"),
+        deny(InspectionTarget::Path, ".env"),
+        deny(InspectionTarget::Path, "my secret"),
+        deny(InspectionTarget::QueryString, "union select"),
+        deny(
+            InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 65_536,
+            },
+            "drop table",
+        ),
+    ];
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            listeners: vec![ListenerRuntimePolicy {
+                listener_id,
+                tls: None,
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: vec![],
+            }],
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies,
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let publisher = SnapshotPublisher::new(snapshot, 2);
+    let drops = Arc::new(TelemetryDropCounters::new());
+    let (emitter, _consumer) =
+        telemetry_channel_with_counters(TelemetryConfig::default(), Arc::clone(&drops)).unwrap();
+    let metrics = Arc::new(TelemetryMetrics::new(drops));
+    let health = Arc::new(DataPlaneHealthView::new(Arc::clone(&metrics)));
+    let handle = DataPlaneServer::start(
+        DataPlaneConfig {
+            listener_id,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: ListenerTlsMode::PlaintextHttp1,
+            limits: ListenerLimits::default(),
+            timeouts: ListenerTimeouts::default(),
+            ssrf_policy: Arc::new(SsrfPolicy::default()),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            redaction_rules: RedactionRules::default(),
+            dns_resolver: None,
+            upstream_tls_override: None,
+        },
+        publisher.reader(),
+        emitter,
+        metrics,
+        health,
+    )
+    .await
+    .unwrap();
+
+    let addr = handle.addr();
+    let status = async |method: &str, target: &str, headers: &str, body: &str| {
+        let length = if method == "POST" && !headers.contains("chunked") {
+            format!("Content-Length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\nHost: inspect.ossyra.test\r\n{headers}{length}Connection: close\r\n\r\n{body}"
+        );
+        RawHttpClient::send_tcp(addr, raw.as_bytes(), Duration::from_secs(10))
+            .await
+            .unwrap()
+            .status_code
+    };
+
+    for path in [
+        "/%61dmin",
+        "/ad%6Din",
+        "/%2eenv",
+        "/x/%2E%65nv",
+        "/my%20secret",
+    ] {
+        assert_eq!(status("GET", path, "", "").await, Some(403), "{path}");
+    }
+    assert_eq!(status("GET", "/?q=union%20select", "", "").await, Some(403));
+
+    let form = "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n";
+    for body in ["q=drop+table", "q=drop%20table"] {
+        assert_eq!(status("POST", "/", form, body).await, Some(403), "{body}");
+    }
+    assert_eq!(
+        status("POST", "/", "Content-Encoding: gzip\r\n", "opaque").await,
+        Some(415),
+        "a compressed body cannot be inspected, so it must not pass"
+    );
+    assert_eq!(upstream.captured_requests().len(), 0);
+
+    let tiny_chunks = format!("{}0\r\n\r\n", "1\r\na\r\n".repeat(1_500));
+    assert_eq!(
+        status("POST", "/", "Transfer-Encoding: chunked\r\n", &tiny_chunks).await,
+        Some(200),
+        "a benign upload in many small chunks is allowed"
+    );
+
+    handle.shutdown().await;
+    upstream.shutdown().await;
+}
