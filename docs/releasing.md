@@ -25,7 +25,10 @@ Pre-releases are tagged `vX.Y.Z-rc.N`.
    git tag -a vX.Y.Z -m "Ossyra X.Y.Z" && git push origin vX.Y.Z
    ```
 
-4. The `Release` workflow checks the tag against the version, builds the Linux archives, writes
-   `SHA256SUMS` and publishes the release with the changelog section as notes.
+4. The `Release` workflow checks that the tag is on `main` and matches the version, builds the
+   Linux archives, writes `SHA256SUMS` and publishes the release with the changelog section as
+   notes.
+
+The archives need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later).
 
 Tags are never moved or reused. A broken release is fixed by a new patch release.

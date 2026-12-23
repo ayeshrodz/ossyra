@@ -17,12 +17,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Require the tag to be on main
+        run: git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
       - name: Create the draft release once
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
-            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes ""
+          if state=$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft 2>/dev/null); then
+            # Published assets are never replaced.
+            test "$state" = true
+            exit 0
+          fi
+          gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes ""
 
   build:
     name: build ${{ matrix.target }}
@@ -35,8 +42,9 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
+    # Dependency build scripts run here, so this job has no write access.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,12 +71,11 @@ jobs:
           cp target/release/ossyra README.md CHANGELOG.md LICENSE "dist/${name}/"
           if [ -f install.sh ]; then cp -r install.sh deploy "dist/${name}/"; fi
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
-      - name: Upload to the draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish:
     name: publish
@@ -80,6 +87,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
       - name: Write notes and checksums, then publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,10 +98,8 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" 'index($0, "## [" v "]") == 1 {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "no changelog section for $version" >&2; exit 1; }
-          mkdir assets
-          gh release download "${GITHUB_REF_NAME}" --dir assets --pattern '*.tar.gz'
           (cd assets && sha256sum *.tar.gz > SHA256SUMS)
-          gh release upload "${GITHUB_REF_NAME}" assets/SHA256SUMS --clobber
+          gh release upload "${GITHUB_REF_NAME}" assets/*.tar.gz assets/SHA256SUMS --clobber
           prerelease=false
           case "$version" in *-*) prerelease=true ;; esac
           gh release edit "${GITHUB_REF_NAME}" --notes-file notes.md --draft=false --prerelease="$prerelease"
