@@ -9,10 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ossyra-domain = { version = "0.0.0", path = "../ossyra-domain" }
-ossyra-policy = { version = "0.0.0", path = "../ossyra-policy" }
-ossyra-storage = { version = "0.0.0", path = "../ossyra-storage" }
-ossyra-telemetry = { version = "0.0.0", path = "../ossyra-telemetry" }
+ossyra-domain = { path = "../ossyra-domain" }
+ossyra-policy = { path = "../ossyra-policy" }
+ossyra-storage = { path = "../ossyra-storage" }
+ossyra-telemetry = { path = "../ossyra-telemetry" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

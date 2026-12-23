@@ -85,8 +85,11 @@ plane that validates and publishes changes. See the decision records:
 [configuration and policy](docs/adr/0003-configuration-policy-and-persistence.md), and the
 [threat model](docs/security/threat-model.md).
 
-## Licensing
+## Contributing
 
-`MIT OR Apache-2.0`, at your option: [LICENSE-MIT](LICENSE-MIT) or
-[LICENSE-APACHE](LICENSE-APACHE). Unless you state otherwise, any contribution you submit for
-inclusion is dual-licensed the same way, without additional terms.
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); [VISION.md](VISION.md)
+says what the project is for and [ROADMAP.md](ROADMAP.md) what comes next.
+
+## License
+
+[MIT](LICENSE)

@@ -17,9 +17,9 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
-ossyra-domain = { path = "../ossyra-domain", version = "0.0.0" }
-ossyra-policy = { path = "../ossyra-policy", version = "0.0.0" }
-ossyra-telemetry = { path = "../ossyra-telemetry", version = "0.0.0" }
+ossyra-domain = { path = "../ossyra-domain" }
+ossyra-policy = { path = "../ossyra-policy" }
+ossyra-telemetry = { path = "../ossyra-telemetry" }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true
@@ -31,6 +31,6 @@ tower-service.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ossyra-domain = { path = "../ossyra-domain", version = "0.0.0", features = ["test-support"] }
-ossyra-test-harness = { path = "../ossyra-test-harness", version = "0.0.0" }
+ossyra-domain = { path = "../ossyra-domain", features = ["test-support"] }
+ossyra-test-harness = { path = "../ossyra-test-harness" }
 rcgen.workspace = true

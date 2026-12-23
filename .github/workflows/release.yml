@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    name: draft
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require the tag to be on main
+        run: git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
+      - name: Create the draft release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if state=$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft 2>/dev/null); then
+            # Published assets are never replaced.
+            test "$state" = true
+            exit 0
+          fi
+          gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes ""
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Dependency build scripts run here, so this job has no write access.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the workspace version
+        run: |
+          version=$(sed -nE '/^\[workspace.package\]/,/^\[/ s/^version = "(.*)"/\1/p' Cargo.toml)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match version ${version}" >&2
+            exit 1
+          fi
+      - name: Read the pinned toolchain
+        id: toolchain
+        run: echo "channel=$(sed -nE 's/^channel *= *"(.*)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - name: Build
+        run: cargo build --release --locked -p ossyra
+      - name: Package
+        run: |
+          name="ossyra-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp target/release/ossyra README.md CHANGELOG.md LICENSE "dist/${name}/"
+          if [ -f install.sh ]; then cp -r install.sh deploy "dist/${name}/"; fi
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Write notes and checksums, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" 'index($0, "## [" v "]") == 1 {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no changelog section for $version" >&2; exit 1; }
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS)
+          gh release upload "${GITHUB_REF_NAME}" assets/*.tar.gz assets/SHA256SUMS --clobber
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          gh release edit "${GITHUB_REF_NAME}" --notes-file notes.md --draft=false --prerelease="$prerelease"
