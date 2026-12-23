@@ -139,3 +139,17 @@ async fn https_listener_starts_from_certificate_files() {
         .shutdown_graceful(std::time::Duration::from_secs(1))
         .await;
 }
+
+#[test]
+fn empty_xdg_config_home_falls_back_to_the_home_directory() {
+    let home = temp("xdg");
+    let out = Command::new(env!("CARGO_BIN_EXE_ossyra"))
+        .arg("console")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", "")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let expected = home.join(".config/ossyra/admin.token");
+    assert!(err.contains(expected.to_str().unwrap()), "{err}");
+}

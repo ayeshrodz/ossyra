@@ -1,31 +1,87 @@
 # Ossyra
 
-Ossyra is a lightweight, self-hosted, high-performance application-edge proxy in Rust that protects, observes, understands, and progressively adapts to the behaviour of applications behind it.
+A lightweight, self-hosted application-edge proxy written in Rust. It sits in front of your web
+application, forwards requests to it, blocks what you tell it to block, and keeps an audit trail.
 
-## Status
+## Try it
 
-Architecture validation (Phase 0). Product implementation has not yet started.
+Needs Linux, [Rust](https://rustup.rs) and a C compiler.
 
-## Architecture Overview
+```bash
+cargo run --release -p ossyra -- demo
+```
 
-- **Single binary, modular monolith:** Strict logical separation between a deterministic, lock-free data plane and an asynchronous local control plane.
-- **Local-first reliability:** Live request forwarding and policy enforcement operate locally from immutable compiled snapshots without depending on external providers or synchronous database calls.
-- **Versioned, auditable security policy:** Configuration and security policies are typed, validated before activation, applied atomically, and support rollback to last-known-good snapshots.
+This starts a sample application, the proxy on `127.0.0.1:8080` and a web console, and prints a
+sign-in link for the console. Send a request, add a rule in the console, and send it again:
 
-## Phase 0 Architecture Documentation
+```bash
+curl -i 'http://127.0.0.1:8080/search?q=union+select'
+```
 
-- [ADR-0001: Networking Foundation Selection](docs/adr/0001-networking-foundation.md) *(Proposed)*
-- [ADR-0002: Modular Monolith & Data-Plane / Control-Plane Boundary](docs/adr/0002-modular-monolith-and-plane-boundaries.md) *(Proposed)*
-- [ADR-0003: Configuration Domains, Policy Lifecycle & Persistence Boundaries](docs/adr/0003-configuration-policy-and-persistence.md) *(Proposed)*
-- [Initial Domain Model](docs/architecture/domain-model.md)
-- [Initial Threat Model & Failure-Mode Matrix](docs/security/threat-model.md)
-- [Test Strategy, Verification Harness & Benchmark Plan](docs/testing/test-strategy.md)
+## Install
+
+```bash
+./install.sh --upstream 127.0.0.1:3000    # the address of your application
+ossyra run
+```
+
+Add `--service` to keep it running as a systemd user service, and use `ossyra console` to get the
+sign-in link. `./install.sh --uninstall` removes it and keeps your data.
+
+The setup lives in `~/.config/ossyra/`:
+
+| File | Purpose |
+|---|---|
+| `ossyra.toml` | listeners, applications, routes and upstreams |
+| `bootstrap.toml` | hard limits that need a restart to change |
+| `admin.token` | console sign-in token (keep it private) |
+| `ossyra.db` | rules, events and the audit trail |
+| `certs/` | TLS certificates and keys (optional) |
+
+Visitors must use a host name listed under `hosts` in `ossyra.toml`. The starter setup allows
+`localhost` and `127.0.0.1`; add your domain there.
+
+### HTTPS
+
+Put the PEM files in `~/.config/ossyra/certs/`, make both readable only by you (`chmod 600`), and
+add this to the listener in `ossyra.toml`, using absolute paths:
+
+```toml
+[listeners.runtime.tls]
+cert_ref = "file:///home/you/.config/ossyra/certs/cert.pem"
+key_ref = "file:///home/you/.config/ossyra/certs/key.pem"
+require_sni = true
+```
+
+## What works
+
+- HTTP/1.1 and HTTP/2 reverse proxying, TLS termination, round-robin and weighted load balancing,
+  passive health tracking and circuit breaking.
+- Blocking rules on path, query string, headers or the first 64 KiB of the body, applied without a
+  restart and removable at any time.
+- Rate limiting, protection against request smuggling and server-side request forgery.
+- A hash-chained audit trail (`ossyra verify-audit`), online backup and Prometheus metrics.
+
+## Not there yet
+
+- No active health checks: an upstream is only marked unhealthy after real requests fail.
+- No automatic canary rollback or incident grouping.
+- OpenAPI import and drift detection exist as a library, not yet in the console or API.
+- Rules match literal text, not patterns. Body rules do not decode form or JSON encoding, so treat
+  them as a safety net, not as your application's input validation.
+- The console only listens on the local machine. To reach it from elsewhere, use an SSH tunnel.
+
+## Design
+
+One binary with a data plane that serves traffic from an immutable in-memory snapshot and a control
+plane that validates and publishes changes. See the decision records:
+[networking](docs/adr/0001-networking-foundation.md),
+[architecture](docs/adr/0002-modular-monolith-and-plane-boundaries.md),
+[configuration and policy](docs/adr/0003-configuration-policy-and-persistence.md), and the
+[threat model](docs/security/threat-model.md).
 
 ## Licensing
 
-Ossyra is dual-licensed under either of the following, at your option (`MIT OR Apache-2.0`):
-
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license (Section 5), shall be dual-licensed as above, without any additional terms or conditions.
+`MIT OR Apache-2.0`, at your option: [LICENSE-MIT](LICENSE-MIT) or
+[LICENSE-APACHE](LICENSE-APACHE). Unless you state otherwise, any contribution you submit for
+inclusion is dual-licensed the same way, without additional terms.

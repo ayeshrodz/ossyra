@@ -136,6 +136,9 @@ stateDiagram-v2
 - **AuthN / AuthZ & Anti-CSRF / Anti-DNS-Rebinding:**
   - Constant-time bearer token verification (`subtle::ConstantTimeEq`).
   - Explicit least-privilege scopes: `system:read`, `config:write`, `policy:propose`, `policy:approve`, `policy:rollback`, `audit:read`.
+  - The web console is served by the loopback HTTP listener. Its static files are public and hold no
+    data; every API call still needs the token. A request with an `Origin` header is accepted only
+    when it equals `http://<Host>` of this listener. All other origins are rejected.
   - Admin HTTP listener validates `Host` header strictly against configured loopback/admin hostnames, requires `Authorization` + `Content-Type: application/json` for mutations, sends zero permissive CORS headers by default, and enforces connection, body-size, and auth-failure rate limits.
 - **Prometheus `/metrics` Placement:** Exposed strictly on the authenticated Management API (`/api/v1/metrics`) or an explicitly configured loopback-only metrics listener; **forbidden** on public proxy listeners.
 

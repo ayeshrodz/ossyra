@@ -1,0 +1,13 @@
+[Unit]
+Description=Ossyra application-edge proxy
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/ossyra run --dir %h/.config/ossyra
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

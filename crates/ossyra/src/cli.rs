@@ -1,6 +1,7 @@
 //! Pure-Rust CLI parser and subcommand executor (`init`, `validate`, `start`, `status`, `backup`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -320,6 +321,7 @@ Defaults: proxy 127.0.0.1:8080, upstream 127.0.0.1:3000, console 127.0.0.1:9180.
 /// `$XDG_CONFIG_HOME/ossyra`, else `~/.config/ossyra`, else `./ossyra-setup`.
 fn default_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .map_or_else(|| PathBuf::from("ossyra-setup"), |base| base.join("ossyra"))
@@ -380,7 +382,15 @@ async fn serve_setup(dir: &std::path::Path, admin_http: SocketAddr) -> Result<St
         println!("Proxy listening on {addr}");
     }
     if let Some(admin) = runtime.admin_http_addr() {
-        println!("Web console: {}", console_url(dir, admin)?);
+        // The sign-in link carries the token, so it is never written to a service log.
+        if std::io::stdout().is_terminal() {
+            println!("Web console: {}", console_url(dir, admin)?);
+        } else {
+            println!(
+                "Web console: http://{admin}/ (sign-in link: ossyra console --dir {})",
+                dir.display()
+            );
+        }
     }
     println!("Press Ctrl+C to stop.");
     wait_for_shutdown_signal().await;
