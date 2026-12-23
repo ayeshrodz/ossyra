@@ -1,5 +1,6 @@
 //! Pure-Rust CLI parser and subcommand executor (`init`, `validate`, `start`, `status`, `backup`).
 
+use ossyra_domain::UpstreamHost;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal as _;
 use std::net::SocketAddr;
@@ -62,8 +63,8 @@ pub enum CliCommand {
     },
     Demo {
         dir: PathBuf,
-        listen: SocketAddr,
-        upstream: SocketAddr,
+        listen: Option<SocketAddr>,
+        upstream: Option<SocketAddr>,
         admin_http: SocketAddr,
     },
     Console {
@@ -130,8 +131,8 @@ where
                     || default_dir().with_file_name("ossyra-demo"),
                     PathBuf::from,
                 ),
-                listen: addr_flag(&flags, "--listen", DEFAULT_LISTEN)?,
-                upstream: addr_flag(&flags, "--upstream", DEFAULT_UPSTREAM)?,
+                listen: optional_addr(&flags, "--listen", DEFAULT_LISTEN)?,
+                upstream: optional_addr(&flags, "--upstream", DEFAULT_UPSTREAM)?,
                 admin_http: addr_flag(&flags, "--admin-http", DEFAULT_ADMIN)?,
             })
         }
@@ -354,6 +355,62 @@ fn addr_flag(
         .map_err(|e| CliError::InvalidArgs(format!("invalid {name} '{raw}': {e}")))
 }
 
+/// An address flag, or `None` when the user did not pass it.
+fn optional_addr(
+    flags: &std::collections::BTreeMap<&str, &str>,
+    name: &str,
+    default: &str,
+) -> Result<Option<SocketAddr>, CliError> {
+    flags
+        .get(name)
+        .map(|_| addr_flag(flags, name, default))
+        .transpose()
+}
+
+/// The addresses `demo` must use. An existing setup wins over the defaults, and flags that
+/// disagree with it are an error rather than silently ignored.
+fn demo_addresses(
+    dir: &std::path::Path,
+    listen: Option<SocketAddr>,
+    upstream: Option<SocketAddr>,
+) -> Result<(SocketAddr, SocketAddr), String> {
+    let config_path = dir.join(starter::CONFIG_FILE);
+    if !config_path.exists() {
+        let parse = |s: &str| s.parse::<SocketAddr>().map_err(|e| e.to_string());
+        return Ok((
+            listen.map_or_else(|| parse(DEFAULT_LISTEN), Ok)?,
+            upstream.map_or_else(|| parse(DEFAULT_UPSTREAM), Ok)?,
+        ));
+    }
+
+    let config = load_static_config_file(&config_path).map_err(|e| e.to_string())?;
+    let existing_listen = config.listeners.first().map(|l| l.bootstrap.bind_addr);
+    let existing_upstream = config
+        .upstreams
+        .first()
+        .and_then(|u| u.targets.first())
+        .and_then(|t| match t.host {
+            UpstreamHost::LiteralIp(ip) => Some(SocketAddr::new(ip, t.port)),
+            UpstreamHost::Hostname(_) => None,
+        });
+    let (Some(existing_listen), Some(existing_upstream)) = (existing_listen, existing_upstream)
+    else {
+        return Err(format!(
+            "{} is not a demo setup; use `ossyra run` or another --dir",
+            config_path.display()
+        ));
+    };
+    if listen.is_some_and(|a| a != existing_listen)
+        || upstream.is_some_and(|a| a != existing_upstream)
+    {
+        return Err(format!(
+            "{} already forwards {existing_listen} to {existing_upstream}; delete it to change addresses",
+            dir.display()
+        ));
+    }
+    Ok((existing_listen, existing_upstream))
+}
+
 fn require_existing_db(db: &std::path::Path) -> Result<(), CliError> {
     if db.is_file() {
         Ok(())
@@ -429,6 +486,8 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             upstream,
             admin_http,
         } => {
+            let (listen, upstream) =
+                demo_addresses(&dir, listen, upstream).map_err(CliError::Execution)?;
             let backend = TcpListener::bind(upstream).await.map_err(|e| {
                 CliError::Execution(format!(
                     "cannot start the sample app on {upstream}: {e} (choose another with --upstream)"
@@ -703,5 +762,29 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod demo_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_demo_run_keeps_the_existing_addresses_and_rejects_different_flags() {
+        let dir = std::env::temp_dir().join(format!("ossyra-demo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listen: SocketAddr = "127.0.0.1:31080".parse().unwrap();
+        let upstream: SocketAddr = "127.0.0.1:31300".parse().unwrap();
+        starter::write_starter_setup(&dir, listen, upstream).unwrap();
+
+        assert_eq!(demo_addresses(&dir, None, None), Ok((listen, upstream)));
+        assert_eq!(
+            demo_addresses(&dir, Some(listen), None),
+            Ok((listen, upstream))
+        );
+        let other = "127.0.0.1:31081".parse().unwrap();
+        assert!(demo_addresses(&dir, Some(other), None).is_err());
+        assert!(demo_addresses(&dir, None, Some(other)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

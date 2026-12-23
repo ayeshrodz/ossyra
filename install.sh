@@ -35,7 +35,10 @@ command -v cc >/dev/null || { echo "A C compiler is required (e.g. build-essenti
 
 echo "Building (the first build takes a few minutes)..."
 (cd "$here" && cargo build --release --locked -p ossyra)
-built="${CARGO_TARGET_DIR:-${here}/target}/release/ossyra"
+target_dir="${CARGO_TARGET_DIR:-${here}/target}"
+# Cargo ran in $here, so a relative target directory is relative to it.
+case "$target_dir" in /*) ;; *) target_dir="${here}/${target_dir}" ;; esac
+built="${target_dir}/release/ossyra"
 install -D -m 0755 "$built" "${bin_dir}/ossyra"
 
 if [ -f "${config_dir}/ossyra.toml" ]; then
@@ -46,6 +49,8 @@ fi
 
 if [ "$service" = yes ]; then
   install -D -m 0644 "${here}/deploy/ossyra.service" "$unit"
+  # Point the unit at the directory set up above, which XDG_CONFIG_HOME may have moved.
+  sed -i "s|--dir %h/.config/ossyra|--dir \"${config_dir}\"|" "$unit"
   systemctl --user daemon-reload
   systemctl --user enable ossyra.service
   systemctl --user restart ossyra.service

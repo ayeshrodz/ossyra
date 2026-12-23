@@ -53,6 +53,9 @@ key_ref = "file:///home/you/.config/ossyra/certs/key.pem"
 require_sni = true
 ```
 
+The starter listener speaks HTTP/1.1. To also offer HTTP/2 over TLS, set
+`protocols = "Http1AndHttp2"` in the listener's `bootstrap` table.
+
 ## What works
 
 - HTTP/1.1 and HTTP/2 reverse proxying, TLS termination, round-robin and weighted load balancing,
@@ -67,7 +70,7 @@ require_sni = true
 - No active health checks: an upstream is only marked unhealthy after real requests fail.
 - No automatic canary rollback or incident grouping.
 - OpenAPI import and drift detection exist as a library, not yet in the console or API.
-- Rules match literal text, not patterns. Body rules do not decode form or JSON encoding, so treat
+- Rules match literal text, not patterns. Body rules decode form encoding but not JSON escapes, so treat
   them as a safety net, not as your application's input validation.
 - The console only listens on the local machine. To reach it from elsewhere, use an SSH tunnel.
 

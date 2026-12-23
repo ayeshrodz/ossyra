@@ -1131,6 +1131,7 @@ impl ControlPlaneService {
             payload_json: serde_json::json!({
                 "policy_id": policy_id.to_string(),
                 "state": target_state,
+                "confirm_direct_activation": confirm_direct_activation,
             })
             .to_string(),
         })?;
