@@ -30,6 +30,7 @@ use crate::config_loader::{
     ConfigError, StaticProxyConfig, check_external_intelligence_egress, validate_and_merge_config,
     validate_intelligence_egress_mutation, validate_listener_bootstrap_immutability,
 };
+use crate::openapi::{ImportedApiSpec, OpenApiError, parse_openapi_json};
 
 const DEFAULT_LKG_HISTORY: usize = 8;
 const TELEMETRY_BATCH_SIZE: usize = 128;
@@ -59,6 +60,15 @@ pub enum ControlPlaneError {
     InvalidPolicyMutation(&'static str),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+}
+
+/// Error returned by [`ControlPlaneService::import_openapi_spec`].
+#[derive(Debug, Error)]
+pub enum OpenApiImportError {
+    #[error(transparent)]
+    OpenApi(#[from] OpenApiError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 /// Counts of active inventory entities tracked by the control plane.
@@ -1296,6 +1306,38 @@ impl ControlPlaneService {
         Ok(published.metadata.clone())
     }
 
+    /// Imports and validates an untrusted OpenAPI 3.x JSON specification as strictly advisory
+    /// (`Provenance::Imported`), appending a verified SHA-256 `AuditRecord` (`action: "openapi.import"`).
+    ///
+    /// **CRITICAL ADR-0003 INVARIANT:** Never mutates active routes, never activates enforcement
+    /// policies, and never publishes a live snapshot.
+    pub fn import_openapi_spec(
+        &self,
+        actor: &ActorRef,
+        raw_json: &[u8],
+    ) -> Result<(ImportedApiSpec, StoredAuditRecord), OpenApiImportError> {
+        let spec = parse_openapi_json(raw_json)?;
+        let _tx = self.tx_lock.lock().expect("tx_lock poisoned");
+        let mut storage = self.storage.lock().expect("storage lock poisoned");
+        let audit_rec = storage.append_audit_record(&NewAuditEntry {
+            actor: actor.clone(),
+            action: "openapi.import".to_owned(),
+            target_kind: "openapi_spec".to_owned(),
+            target_id: spec.spec_digest.to_string(),
+            timestamp: now_timestamp(),
+            payload_json: serde_json::json!({
+                "title": spec.title,
+                "version": spec.version,
+                "openapi_version": spec.openapi_version,
+                "operation_count": spec.operations.len(),
+                "draft_route_count": spec.draft_routes.len(),
+                "provenance": Provenance::Imported,
+            })
+            .to_string(),
+        })?;
+        Ok((spec, audit_rec))
+    }
+
     /// Lists persisted security events drained from the telemetry lane.
     pub fn list_security_events(
         &self,
@@ -2303,5 +2345,38 @@ mod tests {
                 .lifecycle_state,
             PolicyLifecycleState::RolledBack
         );
+    }
+
+    #[test]
+    fn import_openapi_spec_audits_advisory_import_without_mutating_live_snapshot() {
+        let svc = make_service();
+        let reader = svc.snapshot_reader();
+        assert_eq!(reader.load().metadata.generation, 1);
+        assert_eq!(svc.status().unwrap().inventory.routes, 0);
+
+        let raw = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "Billing API", "version": "2.0.0" },
+            "paths": {
+                "/v2/invoices/{invoice_id}": {
+                    "get": { "operationId": "getInvoice" }
+                }
+            }
+        }"#;
+
+        let (spec, audit_rec) = svc
+            .import_openapi_spec(&operator(), raw.as_bytes())
+            .expect("valid OpenAPI import");
+        assert_eq!(spec.operations.len(), 1);
+        assert_eq!(spec.operations[0].provenance, Provenance::Imported);
+        assert_eq!(audit_rec.action, "openapi.import");
+        assert_eq!(audit_rec.target_id, spec.spec_digest.to_string());
+
+        // CRITICAL ADR-0003 INVARIANT: live snapshot generation & active routes MUST NOT change!
+        assert_eq!(reader.load().metadata.generation, 1);
+        let status = svc.status().unwrap();
+        assert_eq!(status.snapshot_generation, 1);
+        assert_eq!(status.inventory.routes, 0);
+        assert_eq!(status.audit_chain.record_count, 1);
     }
 }

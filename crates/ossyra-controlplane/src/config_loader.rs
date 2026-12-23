@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use ossyra_domain::{
@@ -460,28 +460,103 @@ fn validate_upstream_against_bootstrap(
                 reason: "upstream target weight must be greater than zero",
             });
         }
-        if let UpstreamHost::LiteralIp(ip) = target.host {
-            if target.scheme == UpstreamScheme::Https
-                && target
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .is_empty()
-            {
-                return Err(ConfigError::InvalidUpstream {
-                    upstream_name: upstream.name.clone(),
-                    reason: "HTTPS literal-IP upstream target requires non-empty tls_server_name",
-                });
-            }
-            let addr = SocketAddr::new(ip, target.port);
-            validate_literal_target(addr, &upstream.origin, &ssrf_policy).map_err(|e| {
-                ConfigError::SsrfViolation {
-                    upstream_name: upstream.name.clone(),
-                    detail: e.to_string(),
+        match &target.host {
+            UpstreamHost::LiteralIp(ip) => {
+                if target.scheme == UpstreamScheme::Https
+                    && target
+                        .tls_server_name
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(ConfigError::InvalidUpstream {
+                        upstream_name: upstream.name.clone(),
+                        reason: "HTTPS literal-IP upstream target requires non-empty tls_server_name",
+                    });
                 }
-            })?;
+                let addr = SocketAddr::new(*ip, target.port);
+                validate_literal_target(addr, &upstream.origin, &ssrf_policy).map_err(|e| {
+                    ConfigError::SsrfViolation {
+                        upstream_name: upstream.name.clone(),
+                        detail: e.to_string(),
+                    }
+                })?;
+            }
+            UpstreamHost::Hostname(raw_host) => {
+                validate_upstream_hostname(&upstream.name, raw_host)?;
+            }
         }
+    }
+
+    Ok(())
+}
+
+fn validate_upstream_hostname(upstream_name: &str, raw_host: &str) -> Result<(), ConfigError> {
+    if raw_host.is_empty()
+        || !raw_host.is_ascii()
+        || raw_host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "upstream hostname must be non-empty ASCII without whitespace or control characters",
+        });
+    }
+
+    let unwrapped = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if unwrapped.parse::<IpAddr>().is_ok() {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "IP literal is forbidden inside UpstreamHost::Hostname; use UpstreamHost::LiteralIp",
+        });
+    }
+
+    // Strip at most one optional trailing DNS root dot.
+    let trimmed = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "upstream hostname must be 1..=253 ASCII bytes",
+        });
+    }
+
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ConfigError::InvalidUpstream {
+                upstream_name: upstream_name.to_owned(),
+                reason: "upstream hostname contains invalid RFC 1123 DNS label",
+            });
+        }
+        // Reject POSIX inet_aton / hex-numeric labels such as 0x7f000001.
+        if label.len() >= 3
+            && (label.starts_with("0x") || label.starts_with("0X"))
+            && label[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ConfigError::InvalidUpstream {
+                upstream_name: upstream_name.to_owned(),
+                reason: "hex-numeric IP label is forbidden inside UpstreamHost::Hostname",
+            });
+        }
+        last_label = label;
+    }
+
+    // Reject all-numeric final label (blocks trailing-dot IPv4, decimal/octal/shortened inet_aton IPv4).
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConfigError::InvalidUpstream {
+            upstream_name: upstream_name.to_owned(),
+            reason: "numeric-only final label / obfuscated IP literal is forbidden inside UpstreamHost::Hostname",
+        });
     }
 
     Ok(())
@@ -917,5 +992,80 @@ mod tests {
             ),
             Err(ConfigError::InvalidUpstream { .. })
         ));
+    }
+
+    #[test]
+    fn eager_ssrf_rejects_empty_whitespace_control_and_ip_literals_in_hostname() {
+        let bootstrap = BootstrapConfig::default();
+        let origin = ConfigOrigin::DynamicApi;
+
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let long_host = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        for bad_host in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "bad host.example.com",
+            "bad\r\nhost.example.com",
+            "169.254.169.254",
+            "169.254.169.254.",
+            "127.0.0.1",
+            "127.1",
+            "0177.0.0.1",
+            "2852039166",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::1]",
+            "api.example.com?q=1",
+            "api.example.com#frag",
+            "api.example.com%20",
+            "*.example.com",
+            "a..b.example.com",
+            "-leading.example.com",
+            "trailing-.example.com",
+            long_label.as_str(),
+            long_host.as_str(),
+        ] {
+            let mut up = sample_upstream("bad-host-up", origin.clone(), false);
+            up.targets[0].host = UpstreamHost::Hostname(bad_host.to_owned());
+            let res = validate_and_merge_config(
+                &bootstrap,
+                &StaticProxyConfig::default(),
+                &[],
+                &[],
+                &[up],
+            );
+            assert!(
+                res.is_err(),
+                "UpstreamHost::Hostname('{bad_host}') must be rejected eagerly at registration"
+            );
+        }
+
+        // Valid RFC 1123 hostnames (including single optional trailing dot) must pass.
+        for good_host in ["backend.example.com", "backend-1.internal.test."] {
+            let mut up = sample_upstream("good-host-up", origin.clone(), false);
+            up.targets[0].host = UpstreamHost::Hostname(good_host.to_owned());
+            assert!(
+                validate_and_merge_config(
+                    &bootstrap,
+                    &StaticProxyConfig::default(),
+                    &[],
+                    &[],
+                    &[up],
+                )
+                .is_ok(),
+                "valid hostname '{good_host}' should pass"
+            );
+        }
     }
 }
