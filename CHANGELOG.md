@@ -29,3 +29,7 @@ First release candidate.
 
 - Encoded paths, query strings and form bodies cannot dodge block rules, and compressed bodies are
   refused where a rule blocks on the body.
+
+### Fixed
+
+- Running out of file descriptors no longer stops the proxy or admin listeners until restart.
