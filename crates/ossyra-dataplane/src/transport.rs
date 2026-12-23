@@ -694,6 +694,41 @@ impl UpstreamTransportPool {
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&built));
         Ok(Arc::clone(entry))
     }
+
+    /// Prunes cached transport pools not present in `active_keys` (`(UpstreamId, config_digest)`).
+    pub fn prune_inactive(
+        &self,
+        active_keys: &std::collections::HashSet<(ossyra_domain::UpstreamId, [u8; 32])>,
+    ) -> usize {
+        let mut guard = self.cache.lock().expect("transport pool mutex poisoned");
+        let before = guard.len();
+        guard.retain(|k, _| active_keys.contains(&(k.upstream_id, *k.config_digest.as_bytes())));
+        before.saturating_sub(guard.len())
+    }
+
+    /// Computes the set of active `(UpstreamId, config_digest)` pool keys for a snapshot.
+    #[must_use]
+    pub fn active_keys_for_snapshot(
+        snapshot: &ossyra_policy::CompiledRuntimeSnapshot,
+    ) -> std::collections::HashSet<(ossyra_domain::UpstreamId, [u8; 32])> {
+        let mut keys = std::collections::HashSet::new();
+        for upstream in snapshot.upstreams.values() {
+            for target in &upstream.targets {
+                let digest = compute_target_config_digest(upstream, target);
+                keys.insert((upstream.id, *digest.as_bytes()));
+            }
+        }
+        keys
+    }
+
+    /// Returns the number of pooled upstream transports currently cached.
+    #[must_use]
+    pub fn cached_pool_count(&self) -> usize {
+        self.cache
+            .lock()
+            .expect("transport pool mutex poisoned")
+            .len()
+    }
 }
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {

@@ -32,10 +32,11 @@ pub use ids::{
 };
 pub use path::{NormalizedPath, PathError};
 pub use policy_spec::{
-    AdvisoryAction, ApprovalRecord, EvidenceRef, HardEnforcementActionSpec, PolicyActionSpec,
-    PolicyCondition, PolicyLifecycleState, PolicyRuntimeFailureMode, PolicyScope, PolicySpecError,
-    PolicyVersion, RateLimitKey, RateLimitOverflowPolicy, RiskClass, SecurityEventCategory,
-    SecurityPolicy, Severity,
+    AdvisoryAction, ApprovalRecord, EvidenceRef, HardEnforcementActionSpec, InspectionMatcher,
+    InspectionRule, InspectionTarget, MAX_BODY_INSPECT_BYTES, MAX_INSPECTION_LENGTH_LIMIT,
+    MAX_INSPECTION_PATTERN_BYTES, PolicyActionSpec, PolicyCondition, PolicyLifecycleState,
+    PolicyRuntimeFailureMode, PolicyScope, PolicySpecError, PolicyVersion, RateLimitKey,
+    RateLimitOverflowPolicy, RiskClass, SecurityEventCategory, SecurityPolicy, Severity,
 };
 pub use provenance::{ActorRef, ConfigOrigin, Provenance, Sha256Digest, Timestamp};
 pub use secret::{SecretBytes, SecretError, SecretReader, SecretRef, SecretScope, SecretWriter};

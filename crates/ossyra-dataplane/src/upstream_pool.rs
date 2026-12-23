@@ -211,6 +211,26 @@ impl UpstreamPoolManager {
         }
     }
 
+    /// Prunes circuit-breaker and round-robin state for upstreams not in `active_upstreams`.
+    pub fn prune_inactive(
+        &self,
+        active_upstreams: &std::collections::HashSet<UpstreamId>,
+    ) -> usize {
+        let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
+        let before = guard.len();
+        guard.retain(|id, _| active_upstreams.contains(id));
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns the number of upstream pools currently tracked in memory.
+    #[must_use]
+    pub fn tracked_upstream_count(&self) -> usize {
+        self.states
+            .lock()
+            .expect("upstream pool mutex poisoned")
+            .len()
+    }
+
     /// Returns a point-in-time [`UpstreamHealthSnapshot`].
     #[must_use]
     pub fn health_snapshot(
