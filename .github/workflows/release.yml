@@ -60,7 +60,7 @@ jobs:
         run: |
           name="ossyra-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
-          cp target/release/ossyra README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          cp target/release/ossyra README.md CHANGELOG.md LICENSE "dist/${name}/"
           if [ -f install.sh ]; then cp -r install.sh deploy "dist/${name}/"; fi
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")

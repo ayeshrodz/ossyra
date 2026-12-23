@@ -3,20 +3,45 @@
 Thank you for helping. Ossyra sits in front of other people's applications, so correctness and
 safe failure matter more than speed of change.
 
-## Where things go
+## Quick links
 
-| You have | Use |
-| --- | --- |
-| A bug or crash | [Bug report](https://github.com/ayeshrodz/ossyra/issues/new?template=bug_report.yml) |
-| A feature or design idea | [Feature request](https://github.com/ayeshrodz/ossyra/issues/new?template=feature_request.yml), before writing code |
-| A docs problem | [Docs report](https://github.com/ayeshrodz/ossyra/issues/new?template=docs_report.yml), or a PR |
-| A question | [Discussions](https://github.com/ayeshrodz/ossyra/discussions) |
-| A security vulnerability | [SECURITY.md](SECURITY.md). Never a public issue |
+[Vision](VISION.md) · [Roadmap](ROADMAP.md) · [Issues](https://github.com/ayeshrodz/ossyra/issues) ·
+[Discussions](https://github.com/ayeshrodz/ossyra/discussions) · [Maintainers](MAINTAINERS.md) ·
+[Security](SECURITY.md)
 
-Small fixes can go straight to a pull request. For anything larger, agree the approach on an
-issue first. Issues labelled
+## How to contribute
+
+1. **Bugs and small fixes**: open a pull request, if the bug fails in real use or a maintainer has
+   accepted its issue.
+2. **New features and architecture changes**: open an issue first and agree the approach.
+3. **Refactor-only or CI-only changes**: only when a maintainer asks for them.
+4. **Questions and setup help**: use Discussions, not issues.
+
+Issues labelled
 [`good first issue`](https://github.com/ayeshrodz/ossyra/labels/good%20first%20issue) and
 [`help wanted`](https://github.com/ayeshrodz/ossyra/labels/help%20wanted) are good places to start.
+Leave a comment so others know you are on one.
+
+## Where things go
+
+| Situation | Use | Include |
+| --- | --- | --- |
+| Bug, crash or wrong behaviour | [Bug report](https://github.com/ayeshrodz/ossyra/issues/new?template=bug_report.yml) | Steps, expected and actual result, version, OS, logs |
+| Missing or wrong documentation | [Docs report](https://github.com/ayeshrodz/ossyra/issues/new?template=docs_report.yml) | Page, what it says, what it should say |
+| Feature or design idea | [Feature request](https://github.com/ayeshrodz/ossyra/issues/new?template=feature_request.yml) | Problem, proposal, alternatives |
+| Question or setup help | [Discussions](https://github.com/ayeshrodz/ossyra/discussions) | What you tried |
+| Security vulnerability | [SECURITY.md](SECURITY.md). Never a public issue | See that page |
+
+### Fix problems people actually hit
+
+A bug-fix pull request needs either a real failure (your own or a reporter's, with version, steps
+and output) or an issue a maintainer has accepted. For problems found by reading code, open the
+issue first. How you found a bug does not matter; whether it happens does.
+
+## Pull request limit
+
+Please keep at most 10 pull requests open at once. Talk to a maintainer first if a larger set of
+changes belongs together.
 
 ## Set up
 
@@ -39,6 +64,10 @@ cargo audit             # if you changed dependencies
 ```
 
 - Branch from `main`, and keep one concern per pull request.
+- Fill in the [pull request template](.github/pull_request_template.md). Lead with the problem and
+  its effect on people, then the evidence. Keep the description current as the change evolves.
+- Leave **Allow edits by maintainers** enabled on pull requests from a fork.
+- Attach before and after screenshots for console changes.
 - A bug fix comes with a test that fails without it. A security control comes with bypass tests.
 - Update the docs and the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) when behaviour
   changes.
@@ -61,9 +90,16 @@ Every change to `main` goes through a pull request with all CI checks passing an
 resolved. Changes to security or availability behaviour also need a maintainer's explicit
 approval. See [GOVERNANCE.md](GOVERNANCE.md).
 
-## Licensing
+Review conversations are yours to drive: answer each one, and say what you changed or why not.
 
-Ossyra is `MIT OR Apache-2.0`. By submitting a contribution you agree that it is licensed the same
-way, without additional terms. There is no contributor licence agreement.
+## Becoming a maintainer
+
+Sustained, careful contributions are the way in. If you want to help triage and review, start a
+thread in Discussions with links to your pull requests and the areas you care about.
+
+## License
+
+Ossyra is [MIT licensed](LICENSE). By submitting a contribution you agree that it is licensed the
+same way. There is no contributor licence agreement.
 
 Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).

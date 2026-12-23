@@ -21,11 +21,11 @@ Architecture validation (Phase 0). Product implementation has not yet started.
 - [Initial Threat Model & Failure-Mode Matrix](docs/security/threat-model.md)
 - [Test Strategy, Verification Harness & Benchmark Plan](docs/testing/test-strategy.md)
 
-## Licensing
+## Contributing
 
-Ossyra is dual-licensed under either of the following, at your option (`MIT OR Apache-2.0`):
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); [VISION.md](VISION.md)
+says what the project is for and [ROADMAP.md](ROADMAP.md) what comes next.
 
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+## License
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license (Section 5), shall be dual-licensed as above, without any additional terms or conditions.
+[MIT](LICENSE)

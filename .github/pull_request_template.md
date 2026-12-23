@@ -7,7 +7,7 @@ Closes #
 ## User impact
 <!-- What someone can now do or should expect. Note breaking changes and upgrade steps. -->
 
-## Why this approach
+## Why this change was made
 
 ## Evidence
 <!-- Commands run and their results, screenshots, logs. Say what you did not test. -->

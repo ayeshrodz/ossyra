@@ -1,0 +1,15 @@
+area:dataplane:
+  - changed-files:
+      - any-glob-to-any-file: ["crates/ossyra-dataplane/**", "crates/ossyra-policy/**"]
+area:controlplane:
+  - changed-files:
+      - any-glob-to-any-file: ["crates/ossyra-controlplane/**", "crates/ossyra-storage/**"]
+area:admin:
+  - changed-files:
+      - any-glob-to-any-file: ["crates/ossyra-admin/**"]
+area:community:
+  - changed-files:
+      - any-glob-to-any-file: [".github/**", "*.md"]
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "*.md"]
