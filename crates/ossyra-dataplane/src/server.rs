@@ -27,9 +27,9 @@ use ossyra_domain::{
     UpstreamId,
 };
 use ossyra_policy::{
-    AppliedAdvisory, AppliedRateLimit, BodyInspectionOutcome, EvaluationDecision,
-    EvaluationRequest, SnapshotReader, evaluate, evaluate_body_inspection_policies,
-    evaluate_form_body_inspection_policies,
+    AppliedAdvisory, AppliedRateLimit, BodyInspectionAction, BodyInspectionOutcome,
+    EvaluationDecision, EvaluationRequest, SnapshotReader, evaluate,
+    evaluate_body_inspection_policies, evaluate_form_body_inspection_policies,
 };
 use ossyra_telemetry::{
     DataPlaneHealthView, PolicyDecisionAction, RedactionRules, SecurityEvent, TelemetryEmitter,
@@ -810,9 +810,10 @@ async fn handle_request(
                 let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
                 let req_is_form = req
                     .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| {
+                    .get_all(header::CONTENT_TYPE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| {
                         v.trim_start()
                             .to_ascii_lowercase()
                             .starts_with("application/x-www-form-urlencoded")
@@ -826,7 +827,16 @@ async fn handle_request(
                     req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
 
                 let is_form = req_is_form;
-                let inspected_req = if !body_inspection_rules.is_empty()
+                // Observe-only rules must never change what happens to a request.
+                let enforces_on_body = body_inspection_rules
+                    .iter()
+                    .any(|p| !matches!(p.action, BodyInspectionAction::Advisory(_)));
+                let peek_deadline = if enforces_on_body {
+                    body_stall
+                } else {
+                    Duration::MAX
+                };
+                let inspected_req = if enforces_on_body
                     && max_body_inspect_bytes > 0
                     && is_compressed
                     && !boxed_req.body().is_end_stream()
@@ -857,7 +867,7 @@ async fn handle_request(
                 } else if !body_inspection_rules.is_empty() && max_body_inspect_bytes > 0 {
                     let inspect_cap = max_body_inspect_bytes.min(MAX_BODY_INSPECT_BYTES);
                     match tokio::time::timeout(
-                        body_stall,
+                        peek_deadline,
                         peek_bounded_body_prefix(boxed_req, inspect_cap),
                     )
                     .await

@@ -757,6 +757,8 @@ async fn deny_rules_cannot_be_dodged_by_encoding_or_small_chunks() {
         Some(415),
         "a compressed body cannot be inspected, so it must not pass"
     );
+    let twice = "Content-Type: text/plain\r\nContent-Type: application/x-www-form-urlencoded\r\n";
+    assert_eq!(status("POST", "/", twice, "q=drop+table").await, Some(403));
     assert_eq!(upstream.captured_requests().len(), 0);
 
     let tiny_chunks = format!("{}0\r\n\r\n", "1\r\na\r\n".repeat(1_500));
@@ -765,6 +767,88 @@ async fn deny_rules_cannot_be_dodged_by_encoding_or_small_chunks() {
         Some(200),
         "a benign upload in many small chunks is allowed"
     );
+
+    handle.shutdown().await;
+    upstream.shutdown().await;
+}
+
+/// Observe-only body rules must never change what happens to a request.
+#[tokio::test]
+async fn advisory_body_rules_never_block_a_compressed_body() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .unwrap();
+    let listener_id = ListenerId::new();
+    let up = make_http_upstream("backend", upstream.addr());
+    let app = make_app("api", "inspect.ossyra.test", up.id);
+    let route = make_route(app.id, up.id, "/", &[HttpMethod::Post]);
+    let observe = make_policy(
+        PolicyScope::Route(route.id),
+        100,
+        Provenance::Declared,
+        PolicyActionSpec::Advisory(AdvisoryAction::ObserveOnly),
+        vec![PolicyCondition::Inspect(InspectionRule {
+            target: InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 1024,
+            },
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("anything".to_owned()),
+        })],
+    );
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            listeners: vec![ListenerRuntimePolicy {
+                listener_id,
+                tls: None,
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: vec![],
+            }],
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies: vec![observe],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let publisher = SnapshotPublisher::new(snapshot, 2);
+    let drops = Arc::new(TelemetryDropCounters::new());
+    let (emitter, _consumer) =
+        telemetry_channel_with_counters(TelemetryConfig::default(), Arc::clone(&drops)).unwrap();
+    let metrics = Arc::new(TelemetryMetrics::new(drops));
+    let health = Arc::new(DataPlaneHealthView::new(Arc::clone(&metrics)));
+    let handle = DataPlaneServer::start(
+        DataPlaneConfig {
+            listener_id,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: ListenerTlsMode::PlaintextHttp1,
+            limits: ListenerLimits::default(),
+            timeouts: ListenerTimeouts::default(),
+            ssrf_policy: Arc::new(SsrfPolicy::default()),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            redaction_rules: RedactionRules::default(),
+            dns_resolver: None,
+            upstream_tls_override: None,
+        },
+        publisher.reader(),
+        emitter,
+        metrics,
+        health,
+    )
+    .await
+    .unwrap();
+
+    let response = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"POST / HTTP/1.1\r\nHost: inspect.ossyra.test\r\nContent-Encoding: gzip\r\nContent-Length: 6\r\nConnection: close\r\n\r\nopaque",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status_code, Some(200));
 
     handle.shutdown().await;
     upstream.shutdown().await;

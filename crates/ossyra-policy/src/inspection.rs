@@ -255,11 +255,17 @@ impl CompiledBodyCondition {
     /// Evaluates this boolean predicate tree against the peeked body `prefix`.
     #[must_use]
     pub fn evaluate(&self, prefix: &[u8]) -> bool {
+        self.evaluate_views(&[prefix])
+    }
+
+    /// Evaluates the tree where each leaf matches if it matches any spelling of the body, so
+    /// `Not` negates "the body contains this" and not one spelling of it.
+    fn evaluate_views(&self, views: &[&[u8]]) -> bool {
         match self {
-            Self::Rule(rule) => inspect_body_prefix(rule, prefix),
-            Self::All(children) => children.iter().all(|c| c.evaluate(prefix)),
-            Self::Any(children) => children.iter().any(|c| c.evaluate(prefix)),
-            Self::Not(inner) => !inner.evaluate(prefix),
+            Self::Rule(rule) => views.iter().any(|v| inspect_body_prefix(rule, v)),
+            Self::All(children) => children.iter().all(|c| c.evaluate_views(views)),
+            Self::Any(children) => children.iter().any(|c| c.evaluate_views(views)),
+            Self::Not(inner) => !inner.evaluate_views(views),
         }
     }
 
@@ -379,10 +385,7 @@ fn evaluate_body_views(
     let mut winning_enforcement: Option<&BodyInspectionPolicy> = None;
 
     for policy in policies {
-        if !views
-            .iter()
-            .any(|view| policy.body_condition.evaluate(view))
-        {
+        if !policy.body_condition.evaluate_views(views) {
             continue;
         }
         match &policy.action {
@@ -604,5 +607,32 @@ mod tests {
             }
             other => panic!("expected Deny, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_negated_form_rule_accepts_the_encoded_spelling_of_the_required_text() {
+        let rule = CompiledInspectionRule::compile(InspectionRule {
+            target: InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 1024,
+            },
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("a b".to_owned()),
+        })
+        .unwrap();
+        let unless_present = BodyInspectionPolicy {
+            policy_id: SecurityPolicyId::new(),
+            version_id: PolicyVersionId::new(),
+            scope: PolicyScope::Global,
+            priority: 1,
+            body_condition: CompiledBodyCondition::Not(Box::new(CompiledBodyCondition::Rule(rule))),
+            action: BodyInspectionAction::Deny {
+                status_code: 403,
+                reason_code: "missing".to_owned(),
+                pinned_emergency: false,
+            },
+        };
+        assert!(matches!(
+            evaluate_form_body_inspection_policies(&[unless_present], b"q=a+b"),
+            BodyInspectionOutcome::Allow { .. }
+        ));
     }
 }
