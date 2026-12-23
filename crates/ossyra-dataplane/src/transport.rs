@@ -703,18 +703,21 @@ impl UpstreamTransportPool {
         target: &UpstreamTarget,
         limit: Duration,
     ) -> bool {
+        // As on the proxy path, private DNS answers need both bootstrap and upstream opt-in.
+        let mut policy = (*self.ssrf_policy).clone();
+        policy.allow_private_dns_targets &= upstream.allow_private_dns_targets;
         let attempt = async {
             let addrs: Vec<SocketAddr> = match &target.host {
                 UpstreamHost::LiteralIp(ip) => validate_literal_target(
                     SocketAddr::new(*ip, target.port),
                     &upstream.origin,
-                    &self.ssrf_policy,
+                    &policy,
                 )
                 .map(|a| vec![a])
                 .ok()?,
                 UpstreamHost::Hostname(host) => {
                     let ips = self.resolver.resolve(host).await.ok()?;
-                    validate_dns_resolved_ips(host, &ips, target.port, &self.ssrf_policy)
+                    validate_dns_resolved_ips(host, &ips, target.port, &policy)
                         .ok()?
                         .into_iter()
                         .map(|ip| SocketAddr::new(ip, target.port))

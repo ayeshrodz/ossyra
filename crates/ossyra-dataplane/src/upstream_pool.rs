@@ -248,6 +248,17 @@ impl UpstreamPoolManager {
         }
     }
 
+    /// Forgets probe results, so turning checks off cannot leave a target marked down.
+    pub fn clear_probes(&self, upstream_id: UpstreamId) {
+        let mut guard = self.states.lock().expect("upstream pool mutex poisoned");
+        if let Some(state) = guard.get_mut(&upstream_id) {
+            for target in &mut state.targets {
+                target.probed_down = false;
+                target.probe_streak = 0;
+            }
+        }
+    }
+
     /// Prunes circuit-breaker and round-robin state for upstreams not in `active_upstreams`.
     pub fn prune_inactive(
         &self,
@@ -355,6 +366,16 @@ mod tests {
         assert_eq!(healthy(&mgr), all - 1);
         mgr.record_probe(&up, 0, true);
         assert_eq!(healthy(&mgr), all);
+
+        for _ in 0..3 {
+            mgr.record_probe(&up, 0, false);
+        }
+        mgr.clear_probes(up.id);
+        assert_eq!(
+            healthy(&mgr),
+            all,
+            "disabled checks must not keep a target down"
+        );
     }
 
     #[test]

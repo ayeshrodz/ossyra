@@ -359,16 +359,24 @@ async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
         }
         let snapshot = state.snapshots.load();
         next_due.retain(|id, _| snapshot.upstreams.contains_key(id));
-        state
-            .metrics
-            .retain_upstream_health(|id| snapshot.upstreams.keys().any(|k| k.to_string() == id));
+        state.metrics.retain_upstream_health(|id| {
+            snapshot
+                .upstreams
+                .values()
+                .any(|u| u.health_check.interval_ms != 0 && u.id.to_string() == id)
+        });
 
         let now = Instant::now();
         let mut probes = JoinSet::new();
         for upstream in snapshot.upstreams.values() {
             let check = &upstream.health_check;
             // An interval of zero turns active checks off.
-            if check.interval_ms == 0 || next_due.get(&upstream.id).is_some_and(|due| now < *due) {
+            if check.interval_ms == 0 {
+                state.pool_mgr.clear_probes(upstream.id);
+                next_due.remove(&upstream.id);
+                continue;
+            }
+            if next_due.get(&upstream.id).is_some_and(|due| now < *due) {
                 continue;
             }
             next_due.insert(
