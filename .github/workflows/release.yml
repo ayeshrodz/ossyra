@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the workspace version
+        run: |
+          version=$(sed -nE '/^\[workspace.package\]/,/^\[/ s/^version = "(.*)"/\1/p' Cargo.toml)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match version ${version}" >&2
+            exit 1
+          fi
+      - name: Read the pinned toolchain
+        id: toolchain
+        run: echo "channel=$(sed -nE 's/^channel *= *"(.*)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - name: Build
+        run: cargo build --release --locked -p ossyra
+      - name: Package
+        run: |
+          name="ossyra-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp target/release/ossyra README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          if [ -f install.sh ]; then cp -r install.sh deploy "dist/${name}/"; fi
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+      - name: Upload to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
+            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes "" ||
+            gh release view "${GITHUB_REF_NAME}" >/dev/null
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Write notes and checksums, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" 'index($0, "## [" v "]") == 1 {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no changelog section for $version" >&2; exit 1; }
+          mkdir assets
+          gh release download "${GITHUB_REF_NAME}" --dir assets --pattern '*.tar.gz'
+          (cd assets && sha256sum *.tar.gz > SHA256SUMS)
+          gh release upload "${GITHUB_REF_NAME}" assets/SHA256SUMS --clobber
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          gh release edit "${GITHUB_REF_NAME}" --notes-file notes.md --draft=false --prerelease="$prerelease"

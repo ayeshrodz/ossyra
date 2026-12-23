@@ -1,0 +1,16 @@
+name: Docs report
+description: Documentation is wrong, missing or unclear
+labels: [documentation, needs-triage]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Which page or section?
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong or missing?
+    validations:
+      required: true
