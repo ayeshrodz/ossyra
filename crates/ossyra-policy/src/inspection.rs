@@ -101,6 +101,34 @@ fn match_bytes(rule: &CompiledInspectionRule, haystack: &[u8]) -> bool {
     }
 }
 
+/// Tests a query string as sent and as an application would decode it (`%XX` and `+` as space),
+/// so encoding alone cannot dodge a rule. Malformed escapes are kept literally.
+fn raw_or_decoded(query: &str, matches: impl Fn(&[u8]) -> bool) -> bool {
+    let raw = query.as_bytes();
+    if matches(raw) {
+        return true;
+    }
+    if !raw.iter().any(|&b| b == b'%' || b == b'+') {
+        return false;
+    }
+    let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match (raw[i], hex(raw.get(i + 1)), hex(raw.get(i + 2))) {
+            (b'%', Some(hi), Some(lo)) => {
+                decoded.push(u8::try_from(hi * 16 + lo).unwrap_or(b'%'));
+                i += 3;
+                continue;
+            }
+            (b'+', _, _) => decoded.push(b' '),
+            (byte, _, _) => decoded.push(byte),
+        }
+        i += 1;
+    }
+    matches(&decoded)
+}
+
 /// Evaluates a metadata [`CompiledInspectionRule`] (`HeaderValue`, `QueryString`, or `Path`)
 /// in deterministic linear time. Accepts raw header value bytes (`obs-text` safe).
 #[must_use]
@@ -114,7 +142,9 @@ pub fn inspect_request_metadata(
         InspectionTarget::HeaderValue { name } => headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes(rule, v)),
-        InspectionTarget::QueryString => query.is_some_and(|q| match_bytes(rule, q.as_bytes())),
+        InspectionTarget::QueryString => {
+            query.is_some_and(|q| raw_or_decoded(q, |b| match_bytes(rule, b)))
+        }
         InspectionTarget::Path => match_bytes(rule, path.as_bytes()),
         InspectionTarget::BoundedBodyPrefix { .. } => false,
     }
@@ -133,7 +163,7 @@ pub(crate) fn inspect_request_metadata_raw(
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes_raw(&rule.matcher, v)),
         InspectionTarget::QueryString => {
-            query.is_some_and(|q| match_bytes_raw(&rule.matcher, q.as_bytes()))
+            query.is_some_and(|q| raw_or_decoded(q, |b| match_bytes_raw(&rule.matcher, b)))
         }
         InspectionTarget::Path => match_bytes_raw(&rule.matcher, path.as_bytes()),
         InspectionTarget::BoundedBodyPrefix { .. } => false,

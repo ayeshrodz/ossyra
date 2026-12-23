@@ -1,8 +1,6 @@
 //! Pure-Rust CLI parser and subcommand executor (`init`, `validate`, `start`, `status`, `backup`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,22 +12,23 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use ossyra_admin::{AdminTransport, validate_loopback_host};
-use ossyra_controlplane::{
-    ControlPlaneService, StaticProxyConfig, load_bootstrap_file, load_static_config_file,
-};
-use ossyra_domain::{BootstrapConfig, SecretRef, SecretScope};
+use ossyra_controlplane::{ControlPlaneService, load_bootstrap_file, load_static_config_file};
+use ossyra_domain::{SecretRef, SecretScope};
 use ossyra_storage::{ScopePolicy, ScopedSecretReader, SecretStoreConfig, SqliteStorage};
 use ossyra_telemetry::{DataPlaneHealthView, TelemetryMetrics};
 use thiserror::Error;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 use crate::runtime::{OssyraRuntime, RuntimeConfig};
+use crate::starter;
 
 /// Parsed CLI subcommand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CliCommand {
     Init {
         dir: PathBuf,
+        listen: SocketAddr,
+        upstream: SocketAddr,
     },
     Validate {
         bootstrap: PathBuf,
@@ -42,6 +41,7 @@ pub enum CliCommand {
         socket: Option<PathBuf>,
         admin_http: Option<SocketAddr>,
         admin_token_env: Option<String>,
+        tls_dir: Option<PathBuf>,
     },
     Status {
         socket: Option<PathBuf>,
@@ -52,6 +52,25 @@ pub enum CliCommand {
         db: PathBuf,
         out: PathBuf,
     },
+    VerifyAudit {
+        db: PathBuf,
+    },
+    Run {
+        dir: PathBuf,
+        admin_http: SocketAddr,
+    },
+    Demo {
+        dir: PathBuf,
+        listen: SocketAddr,
+        upstream: SocketAddr,
+        admin_http: SocketAddr,
+    },
+    Console {
+        dir: PathBuf,
+        admin_http: SocketAddr,
+    },
+    Help,
+    Version,
 }
 
 /// Errors returned by CLI argument parsing or execution.
@@ -71,28 +90,58 @@ where
 {
     let mut iter = args.into_iter().map(Into::into);
     let _bin = iter.next();
-    let sub = iter.next().ok_or_else(|| {
-        CliError::InvalidArgs(
-            "expected subcommand: init | validate | start | status | backup".to_owned(),
-        )
-    })?;
+    let Some(sub) = iter.next() else {
+        return Ok(CliCommand::Help);
+    };
 
     let rest: Vec<String> = iter.collect();
     match sub.as_str() {
+        "help" | "--help" | "-h" => Ok(CliCommand::Help),
+        "version" | "--version" | "-V" => Ok(CliCommand::Version),
         "init" => {
-            let mut dir = PathBuf::from(".");
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--dir" => {
-                        i += 1;
-                        dir = PathBuf::from(require_value(&rest, i, "--dir")?);
-                    }
-                    other => return Err(CliError::InvalidArgs(format!("unknown flag '{other}'"))),
-                }
-                i += 1;
-            }
-            Ok(CliCommand::Init { dir })
+            let flags = parse_flags(&rest, &["--dir", "--listen", "--upstream"])?;
+            Ok(CliCommand::Init {
+                dir: flags
+                    .get("--dir")
+                    .map_or_else(|| PathBuf::from("."), PathBuf::from),
+                listen: addr_flag(&flags, "--listen", DEFAULT_LISTEN)?,
+                upstream: addr_flag(&flags, "--upstream", DEFAULT_UPSTREAM)?,
+            })
+        }
+        "run" => {
+            let flags = parse_flags(&rest, &["--dir", "--admin-http"])?;
+            Ok(CliCommand::Run {
+                dir: flags.get("--dir").map_or_else(default_dir, PathBuf::from),
+                admin_http: addr_flag(&flags, "--admin-http", DEFAULT_ADMIN)?,
+            })
+        }
+        "console" => {
+            let flags = parse_flags(&rest, &["--dir", "--admin-http"])?;
+            Ok(CliCommand::Console {
+                dir: flags.get("--dir").map_or_else(default_dir, PathBuf::from),
+                admin_http: addr_flag(&flags, "--admin-http", DEFAULT_ADMIN)?,
+            })
+        }
+        "demo" => {
+            let flags = parse_flags(&rest, &["--dir", "--listen", "--upstream", "--admin-http"])?;
+            Ok(CliCommand::Demo {
+                dir: flags.get("--dir").map_or_else(
+                    || default_dir().with_file_name("ossyra-demo"),
+                    PathBuf::from,
+                ),
+                listen: addr_flag(&flags, "--listen", DEFAULT_LISTEN)?,
+                upstream: addr_flag(&flags, "--upstream", DEFAULT_UPSTREAM)?,
+                admin_http: addr_flag(&flags, "--admin-http", DEFAULT_ADMIN)?,
+            })
+        }
+        "verify-audit" => {
+            let flags = parse_flags(&rest, &["--db"])?;
+            Ok(CliCommand::VerifyAudit {
+                db: flags
+                    .get("--db")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| CliError::InvalidArgs("missing --db <path>".to_owned()))?,
+            })
         }
         "validate" => {
             let mut bootstrap = None;
@@ -127,6 +176,7 @@ where
             let mut socket = None;
             let mut admin_http = None;
             let mut admin_token_env = None;
+            let mut tls_dir = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -154,6 +204,10 @@ where
                         })?;
                         admin_http = Some(addr);
                     }
+                    "--tls-dir" => {
+                        i += 1;
+                        tls_dir = Some(PathBuf::from(require_value(&rest, i, "--tls-dir")?));
+                    }
                     "--admin-token-env" => {
                         i += 1;
                         admin_token_env =
@@ -173,6 +227,7 @@ where
                 socket,
                 admin_http,
                 admin_token_env,
+                tls_dir,
             })
         }
         "status" => {
@@ -233,9 +288,104 @@ where
             })
         }
         other => Err(CliError::InvalidArgs(format!(
-            "unknown subcommand '{other}'; expected init | validate | start | status | backup"
+            "unknown subcommand '{other}'; run `ossyra help`"
         ))),
     }
+}
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+const DEFAULT_UPSTREAM: &str = "127.0.0.1:3000";
+const DEFAULT_ADMIN: &str = "127.0.0.1:9180";
+
+const HELP: &str = "Ossyra: self-hosted application-edge proxy
+
+Try it:
+  ossyra demo                 proxy + sample app + web console, one command
+
+Set it up for your app:
+  ossyra init --dir DIR [--listen ADDR] [--upstream ADDR]
+  ossyra run  --dir DIR [--admin-http ADDR]
+  ossyra console --dir DIR    print the web console sign-in link
+
+Advanced:
+  ossyra validate --bootstrap FILE --config FILE
+  ossyra start --bootstrap FILE --config FILE [--db FILE] [--socket PATH]
+               [--admin-http ADDR --admin-token-env VAR] [--tls-dir DIR]
+  ossyra status --socket PATH | --admin-url URL [--token-env VAR]
+  ossyra backup --db FILE --out FILE
+  ossyra verify-audit --db FILE
+
+Defaults: proxy 127.0.0.1:8080, upstream 127.0.0.1:3000, console 127.0.0.1:9180.";
+
+/// `$XDG_CONFIG_HOME/ossyra`, else `~/.config/ossyra`, else `./ossyra-setup`.
+fn default_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map_or_else(|| PathBuf::from("ossyra-setup"), |base| base.join("ossyra"))
+}
+
+fn parse_flags<'a>(
+    args: &'a [String],
+    allowed: &[&str],
+) -> Result<BTreeMap<&'a str, &'a str>, CliError> {
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if !allowed.contains(&flag) {
+            return Err(CliError::InvalidArgs(format!("unknown flag '{flag}'")));
+        }
+        out.insert(flag, require_value(args, i + 1, flag)?);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn addr_flag(
+    flags: &BTreeMap<&str, &str>,
+    name: &str,
+    default: &str,
+) -> Result<SocketAddr, CliError> {
+    let raw = flags.get(name).copied().unwrap_or(default);
+    raw.parse()
+        .map_err(|e| CliError::InvalidArgs(format!("invalid {name} '{raw}': {e}")))
+}
+
+fn require_existing_db(db: &std::path::Path) -> Result<(), CliError> {
+    if db.is_file() {
+        Ok(())
+    } else {
+        Err(CliError::Execution(format!(
+            "database {} does not exist",
+            db.display()
+        )))
+    }
+}
+
+fn console_url(dir: &std::path::Path, admin: SocketAddr) -> Result<String, CliError> {
+    let path = dir.join(starter::TOKEN_FILE);
+    let token = std::fs::read_to_string(&path)
+        .map_err(|e| CliError::Execution(format!("cannot read {}: {e}", path.display())))?;
+    Ok(format!("http://{admin}/#token={}", token.trim()))
+}
+
+/// Runs a setup directory until SIGINT or SIGTERM.
+async fn serve_setup(dir: &std::path::Path, admin_http: SocketAddr) -> Result<String, CliError> {
+    let config = starter::runtime_config(dir, admin_http).map_err(CliError::Execution)?;
+    let runtime = OssyraRuntime::start(config)
+        .await
+        .map_err(|e| CliError::Execution(e.to_string()))?;
+    for (_, addr) in runtime.proxy_addrs() {
+        println!("Proxy listening on {addr}");
+    }
+    if let Some(admin) = runtime.admin_http_addr() {
+        println!("Web console: {}", console_url(dir, admin)?);
+    }
+    println!("Press Ctrl+C to stop.");
+    wait_for_shutdown_signal().await;
+    let _ = runtime.shutdown_graceful(Duration::from_secs(10)).await;
+    Ok("Ossyra shut down cleanly".to_owned())
 }
 
 fn require_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, CliError> {
@@ -247,32 +397,58 @@ fn require_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a s
 /// Executes a parsed [`CliCommand`], returning user-facing stdout text on success.
 pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
     match cmd {
-        CliCommand::Init { dir } => {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| CliError::Execution(format!("failed to create dir: {e}")))?;
-            let bootstrap_path = dir.join("bootstrap.toml");
-            let config_path = dir.join("ossyra.toml");
-
-            let bootstrap_toml = toml::to_string_pretty(&BootstrapConfig::default())
-                .map_err(|e| CliError::Execution(e.to_string()))?;
-            let static_toml = toml::to_string_pretty(&StaticProxyConfig::default())
-                .map_err(|e| CliError::Execution(e.to_string()))?;
-
-            write_create_new(&bootstrap_path, bootstrap_toml.as_bytes()).map_err(|e| {
+        CliCommand::Help => Ok(HELP.to_owned()),
+        CliCommand::Version => Ok(format!("ossyra {}", env!("CARGO_PKG_VERSION"))),
+        CliCommand::Init {
+            dir,
+            listen,
+            upstream,
+        } => {
+            starter::write_starter_setup(&dir, listen, upstream)
+                .map_err(|e| CliError::Execution(format!("init failed: {e}")))?;
+            Ok(format!(
+                "Created a setup in {dir}: requests to {listen} are forwarded to {upstream}.\nNext: ossyra run --dir {dir}",
+                dir = dir.display()
+            ))
+        }
+        CliCommand::Run { dir, admin_http } => serve_setup(&dir, admin_http).await,
+        CliCommand::Console { dir, admin_http } => console_url(&dir, admin_http),
+        CliCommand::Demo {
+            dir,
+            listen,
+            upstream,
+            admin_http,
+        } => {
+            let backend = TcpListener::bind(upstream).await.map_err(|e| {
                 CliError::Execution(format!(
-                    "failed to create {}: {e}",
-                    bootstrap_path.display()
+                    "cannot start the sample app on {upstream}: {e} (choose another with --upstream)"
                 ))
             })?;
-            write_create_new(&config_path, static_toml.as_bytes()).map_err(|e| {
-                CliError::Execution(format!("failed to create {}: {e}", config_path.display()))
-            })?;
-
+            let upstream = backend
+                .local_addr()
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+            if !dir.join(starter::CONFIG_FILE).exists() {
+                starter::write_starter_setup(&dir, listen, upstream)
+                    .map_err(|e| CliError::Execution(format!("init failed: {e}")))?;
+            }
+            println!("Demo setup: {} (delete it to start over)", dir.display());
+            println!("Try:  curl 'http://{listen}/hello?q=shoes'\n");
+            tokio::spawn(starter::serve_sample_backend(backend));
+            serve_setup(&dir, admin_http).await
+        }
+        CliCommand::VerifyAudit { db } => {
+            require_existing_db(&db)?;
+            let storage = SqliteStorage::open(&db)
+                .map_err(|e| CliError::Execution(format!("failed to open DB: {e}")))?;
+            let chain = storage
+                .verify_audit_chain()
+                .map_err(|e| CliError::Execution(format!("audit chain INVALID: {e}")))?;
             Ok(format!(
-                "Initialized safe defaults in {}\n  - {}\n  - {}",
-                dir.display(),
-                bootstrap_path.display(),
-                config_path.display()
+                "Audit chain verified: {} records, head {}",
+                chain.record_count,
+                chain
+                    .head_hash
+                    .map_or_else(|| "none".to_owned(), |h| h.to_string())
             ))
         }
         CliCommand::Validate { bootstrap, config } => {
@@ -308,6 +484,7 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             socket,
             admin_http,
             admin_token_env,
+            tls_dir,
         } => {
             let boot =
                 load_bootstrap_file(&bootstrap).map_err(|e| CliError::Execution(e.to_string()))?;
@@ -343,14 +520,24 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
                 }
             };
 
+            let tls_dir = tls_dir.unwrap_or_else(|| {
+                config
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(starter::CERT_DIR)
+            });
+            let (tls_secrets, initial_tls) =
+                starter::load_listener_tls(&static_cfg, &tls_dir).map_err(CliError::Execution)?;
+
             let runtime = OssyraRuntime::start(RuntimeConfig {
                 bootstrap: boot,
                 static_config: static_cfg,
                 db_path: Some(db),
                 admin_transport,
                 static_config_path: Some(config),
-                tls_secrets: None,
-                initial_tls: BTreeMap::new(),
+                tls_secrets,
+                initial_tls,
                 dns_resolver: None,
                 upstream_tls_override: None,
                 ssrf_policy_override: None,
@@ -476,6 +663,7 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             }
         }
         CliCommand::Backup { db, out } => {
+            require_existing_db(&db)?;
             let storage = SqliteStorage::open(&db)
                 .map_err(|e| CliError::Execution(format!("failed to open DB: {e}")))?;
             storage
@@ -484,12 +672,6 @@ pub async fn execute_command(cmd: CliCommand) -> Result<String, CliError> {
             Ok(format!("Backup written to {}", out.display()))
         }
     }
-}
-
-fn write_create_new(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(contents)?;
-    file.sync_all()
 }
 
 async fn wait_for_shutdown_signal() {

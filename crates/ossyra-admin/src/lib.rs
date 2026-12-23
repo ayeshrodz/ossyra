@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod console;
 pub mod server;
 
 pub use auth::{AdminAuthError, validate_loopback_host, validate_origin_csrf, verify_bearer_token};
