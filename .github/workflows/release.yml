@@ -8,8 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  draft:
+    name: draft
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Create the draft release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
+            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes ""
+
   build:
     name: build ${{ matrix.target }}
+    needs: draft
     strategy:
       matrix:
         include:
@@ -47,13 +64,10 @@ jobs:
           if [ -f install.sh ]; then cp -r install.sh deploy "dist/${name}/"; fi
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
-      - name: Upload to a draft release
+      - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
-            gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --title "Ossyra ${GITHUB_REF_NAME#v}" --notes "" ||
-            gh release view "${GITHUB_REF_NAME}" >/dev/null
           gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber
 
   publish:
