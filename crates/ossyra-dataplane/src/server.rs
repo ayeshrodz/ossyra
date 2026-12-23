@@ -26,7 +26,7 @@ use ossyra_domain::{
     AdvisoryAction, ApplicationId, ForwardedHeaderStrategy, HttpMethod, ListenerId, ListenerLimits,
     ListenerTimeouts, MAX_BODY_INSPECT_BYTES, NormalizedPath, PolicyScope, PolicyVersionId,
     Provenance, RouteId, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
-    UpstreamId,
+    Upstream, UpstreamId,
 };
 use ossyra_policy::{
     AppliedAdvisory, AppliedRateLimit, BodyInspectionAction, BodyInspectionOutcome,
@@ -348,13 +348,22 @@ impl DataPlaneServer {
 }
 
 /// Probes every configured target on its own interval until the listener stops accepting.
+/// Probes run independently, so a slow target delays nothing but itself.
 async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
     let mut next_due: HashMap<UpstreamId, Instant> = HashMap::new();
+    let mut in_flight: HashSet<(UpstreamId, usize)> = HashSet::new();
+    let mut probes: JoinSet<(UpstreamId, usize)> = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
+            Some(done) = probes.join_next() => {
+                if let Ok(key) = done {
+                    in_flight.remove(&key);
+                }
+                continue;
+            }
             _ = tick.tick() => {}
         }
         let snapshot = state.snapshots.load();
@@ -367,7 +376,6 @@ async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
         });
 
         let now = Instant::now();
-        let mut probes = JoinSet::new();
         for upstream in snapshot.upstreams.values() {
             let check = &upstream.health_check;
             // An interval of zero turns active checks off.
@@ -384,37 +392,37 @@ async fn probe_upstreams(state: Arc<SharedState>, cancel: CancellationToken) {
                 now + Duration::from_millis(check.interval_ms.max(100)),
             );
             for index in 0..upstream.targets.len() {
+                let key = (upstream.id, index);
+                // A target still being probed is not probed again.
+                if !in_flight.insert(key) {
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 let upstream = upstream.clone();
                 probes.spawn(async move {
-                    let limit = Duration::from_millis(upstream.health_check.timeout_ms.max(1));
-                    let ok = state
-                        .transport_pool
-                        .probe(&upstream, &upstream.targets[index], limit)
-                        .await;
-                    state.pool_mgr.record_probe(&upstream, index, ok);
+                    probe_one(&state, &upstream, index).await;
+                    key
                 });
             }
         }
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            () = async { while probes.join_next().await.is_some() {} } => {}
-        }
-
-        for upstream in snapshot.upstreams.values() {
-            if upstream.health_check.interval_ms == 0 {
-                continue;
-            }
-            let health = state
-                .pool_mgr
-                .health_snapshot(upstream, Instant::now(), now_timestamp());
-            state.metrics.set_upstream_health(
-                upstream.id.to_string(),
-                health.healthy_targets,
-                health.total_targets,
-            );
-        }
     }
+}
+
+async fn probe_one(state: &SharedState, upstream: &Upstream, index: usize) {
+    let limit = Duration::from_millis(upstream.health_check.timeout_ms.max(1));
+    let ok = state
+        .transport_pool
+        .probe(upstream, &upstream.targets[index], limit)
+        .await;
+    state.pool_mgr.record_probe(upstream, index, ok);
+    let health = state
+        .pool_mgr
+        .health_snapshot(upstream, Instant::now(), now_timestamp());
+    state.metrics.set_upstream_health(
+        upstream.id.to_string(),
+        health.healthy_targets,
+        health.total_targets,
+    );
 }
 
 struct ConnectionMetricGuard(Arc<TelemetryMetrics>);
