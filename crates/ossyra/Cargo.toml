@@ -15,13 +15,13 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-ossyra-admin = { path = "../ossyra-admin", version = "0.0.0" }
-ossyra-controlplane = { path = "../ossyra-controlplane", version = "0.0.0" }
-ossyra-dataplane = { path = "../ossyra-dataplane", version = "0.0.0" }
-ossyra-domain = { path = "../ossyra-domain", version = "0.0.0" }
-ossyra-policy = { path = "../ossyra-policy", version = "0.0.0" }
-ossyra-storage = { path = "../ossyra-storage", version = "0.0.0" }
-ossyra-telemetry = { path = "../ossyra-telemetry", version = "0.0.0" }
+ossyra-admin = { path = "../ossyra-admin" }
+ossyra-controlplane = { path = "../ossyra-controlplane" }
+ossyra-dataplane = { path = "../ossyra-dataplane" }
+ossyra-domain = { path = "../ossyra-domain" }
+ossyra-policy = { path = "../ossyra-policy" }
+ossyra-storage = { path = "../ossyra-storage" }
+ossyra-telemetry = { path = "../ossyra-telemetry" }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,7 +31,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ossyra-domain = { path = "../ossyra-domain", version = "0.0.0", features = ["test-support"] }
-ossyra-test-harness = { path = "../ossyra-test-harness", version = "0.0.0" }
+ossyra-domain = { path = "../ossyra-domain", features = ["test-support"] }
+ossyra-test-harness = { path = "../ossyra-test-harness" }
 rustls-pki-types.workspace = true
 tokio-rustls.workspace = true

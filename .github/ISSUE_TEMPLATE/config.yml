@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or setup help
+    url: https://github.com/ayeshrodz/ossyra/discussions
+    about: Ask in Discussions.
+  - name: Security vulnerability
+    url: https://github.com/ayeshrodz/ossyra/security/advisories/new
+    about: Report privately. Never in a public issue.
