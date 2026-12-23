@@ -675,8 +675,9 @@ fn evaluator_enforces_pinned_emergency_non_override_and_non_bypassable_rate_limi
         &EvaluationRequest {
             host: "shop.example.com",
             path: &path,
+            query: None,
             method: &HttpMethod::Get,
-            headers: &[("X-Bad-Actor", "1")],
+            headers: &[("X-Bad-Actor", b"1")],
             now: ts(150),
         },
     );
@@ -696,6 +697,7 @@ fn evaluator_enforces_pinned_emergency_non_override_and_non_bypassable_rate_limi
         &EvaluationRequest {
             host: "shop.example.com",
             path: &path,
+            query: None,
             method: &HttpMethod::Get,
             headers: &[],
             now: ts(150),
@@ -709,6 +711,8 @@ fn evaluator_enforces_pinned_emergency_non_override_and_non_bypassable_rate_limi
             rewritten_path,
             rate_limits,
             advisories,
+            body_inspection_rules,
+            max_body_inspect_bytes,
         } => {
             assert_eq!(route_id, route.id);
             assert_eq!(application_id, app.id);
@@ -723,6 +727,8 @@ fn evaluator_enforces_pinned_emergency_non_override_and_non_bypassable_rate_limi
             assert!(rate_limits.iter().any(|rl| rl.policy_id == route_rl_pol.id));
             assert_eq!(advisories.len(), 1);
             assert_eq!(advisories[0].policy_id, adv_pol.id);
+            assert!(body_inspection_rules.is_empty());
+            assert_eq!(max_body_inspect_bytes, 0);
         }
         other => panic!("expected Forward, got {other:?}"),
     }
@@ -906,6 +912,7 @@ fn stage4_deny_does_not_charge_app_or_route_rate_limits_and_scope_precedence_hol
         &EvaluationRequest {
             host: "app.example.com",
             path: &admin_path,
+            query: None,
             method: &HttpMethod::Get,
             headers: &[],
             now: ts(150),
@@ -935,6 +942,7 @@ fn stage4_deny_does_not_charge_app_or_route_rate_limits_and_scope_precedence_hol
         &EvaluationRequest {
             host: "app.example.com",
             path: &beta_path,
+            query: None,
             method: &HttpMethod::Get,
             headers: &[],
             now: ts(150),
@@ -1381,6 +1389,7 @@ fn evaluator_rejects_encoded_slash_when_route_disallows_it_without_path_rewrite(
         &EvaluationRequest {
             host: "app.example.com",
             path: &encoded_path,
+            query: None,
             method: &HttpMethod::Get,
             headers: &[],
             now: ts(150),
@@ -1471,4 +1480,398 @@ fn trusted_proxy_compile_rejects_empty_cidrs_unknown_id_and_overly_broad_cidrs()
             ))
         ));
     }
+}
+
+#[test]
+fn inspection_policies_enforce_provenance_gating_metadata_and_deferred_body_rules() {
+    use ossyra_domain::{InspectionMatcher, InspectionRule, InspectionTarget};
+    use ossyra_policy::{BodyInspectionOutcome, evaluate_body_inspection_policies};
+
+    let up = make_upstream("api");
+    let app = make_app("api", &["api.example.com"], Some(up.id));
+    let route = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/").unwrap()),
+        &[HttpMethod::Get, HttpMethod::Post],
+    );
+
+    // 1. Inferred/Imported inspection enforcement policies MUST still fail compile without approval.
+    for prov in [Provenance::Inferred, Provenance::Imported] {
+        let (unapproved_pol, unapproved_ver) = make_policy(
+            PolicyScope::Route(route.id),
+            50,
+            PolicyLifecycleState::Active,
+            prov,
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "inferred-inspect".to_owned(),
+                pinned_emergency: false,
+            }),
+            vec![PolicyCondition::Inspect(InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 1024,
+                },
+                matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("drop table".to_owned()),
+            })],
+            None,
+        );
+        let err = SnapshotCompiler::compile(
+            SnapshotCompileInput {
+                applications: vec![app.clone()],
+                routes: vec![route.clone()],
+                upstreams: vec![up.clone()],
+                policies: vec![(unapproved_pol, unapproved_ver)],
+                ..Default::default()
+            },
+            1,
+            ts(100),
+        )
+        .expect_err("unapproved Inferred/Imported inspection policy must fail compile");
+        assert!(matches!(
+            err,
+            SnapshotCompileError::Policy(PolicyLifecycleError::Provenance(
+                ProvenanceError::ApprovalRequired { .. }
+            ))
+        ));
+    }
+
+    // 2. Advisory (ShadowEvaluate) + Enforced body inspection + metadata query inspection.
+    let (query_pol, query_ver) = make_policy(
+        PolicyScope::Global,
+        100,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "query-sqli".to_owned(),
+            pinned_emergency: true,
+        }),
+        vec![PolicyCondition::Inspect(InspectionRule {
+            target: InspectionTarget::QueryString,
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("union+select".to_owned()),
+        })],
+        None,
+    );
+    let (body_deny_pol, body_deny_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        50,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "body-sqli".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![
+            PolicyCondition::MethodIn(vec![HttpMethod::Post]),
+            PolicyCondition::Inspect(InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 2048,
+                },
+                matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("drop table".to_owned()),
+            }),
+        ],
+        None,
+    );
+    let (shadow_pol, shadow_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        10,
+        PolicyLifecycleState::Active,
+        Provenance::Inferred,
+        PolicyActionSpec::Advisory(AdvisoryAction::ShadowEvaluate {
+            simulated_action: Box::new(HardEnforcementActionSpec::Deny {
+                status_code: 403,
+                reason_code: "shadow-hit".to_owned(),
+                pinned_emergency: false,
+            }),
+        }),
+        vec![PolicyCondition::Inspect(InspectionRule {
+            target: InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 512,
+            },
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("audit-marker".to_owned()),
+        })],
+        None,
+    );
+
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies: vec![
+                (query_pol.clone(), query_ver),
+                (body_deny_pol.clone(), body_deny_ver),
+                (shadow_pol.clone(), shadow_ver),
+            ],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .expect("compile snapshot with inspection policies");
+
+    // Metadata query inspection denies immediately.
+    let path = NormalizedPath::parse("/search").unwrap();
+    let q_decision = evaluate(
+        &snapshot,
+        &EvaluationRequest {
+            host: "api.example.com",
+            path: &path,
+            query: Some("q=1+UnIoN+SeLeCt+1"),
+            method: &HttpMethod::Get,
+            headers: &[],
+            now: ts(150),
+        },
+    );
+    assert!(matches!(
+        q_decision,
+        EvaluationDecision::Deny {
+            status_code: 403,
+            policy_id,
+            ..
+        } if policy_id == query_pol.id
+    ));
+
+    // POST request defers both body_deny_pol (2048) and shadow_pol (512) -> max 2048.
+    let post_decision = evaluate(
+        &snapshot,
+        &EvaluationRequest {
+            host: "api.example.com",
+            path: &path,
+            query: None,
+            method: &HttpMethod::Post,
+            headers: &[],
+            now: ts(150),
+        },
+    );
+    let EvaluationDecision::Forward {
+        body_inspection_rules,
+        max_body_inspect_bytes,
+        ..
+    } = post_decision
+    else {
+        panic!("expected Forward with deferred body inspection");
+    };
+    assert_eq!(body_inspection_rules.len(), 2);
+    assert_eq!(max_body_inspect_bytes, 2048);
+
+    // Malicious body prefix triggers Deny.
+    let deny_outcome =
+        evaluate_body_inspection_policies(&body_inspection_rules, b"payload DROP TABLE users");
+    assert!(matches!(
+        deny_outcome,
+        BodyInspectionOutcome::Deny {
+            status_code: 403,
+            policy_id,
+            ..
+        } if policy_id == body_deny_pol.id
+    ));
+
+    // Advisory-only body prefix returns Allow with ShadowEvaluate advisory.
+    let allow_outcome =
+        evaluate_body_inspection_policies(&body_inspection_rules, b"benign audit-marker ok");
+    match allow_outcome {
+        BodyInspectionOutcome::Allow { advisories } => {
+            assert_eq!(advisories.len(), 1);
+            assert_eq!(advisories[0].0, shadow_pol.id);
+        }
+        other => panic!("expected Allow with advisory, got {other:?}"),
+    }
+}
+
+#[test]
+fn compound_boolean_ast_with_bounded_body_prefix_preserves_any_not_and_all() {
+    use ossyra_domain::{InspectionMatcher, InspectionRule, InspectionTarget};
+    use ossyra_policy::{BodyInspectionOutcome, evaluate_body_inspection_policies};
+
+    let up = make_upstream("api");
+    let app = make_app("api", &["api.example.com"], Some(up.id));
+    let route = make_route(
+        app.id,
+        up.id,
+        &[],
+        PathMatcher::Prefix(NormalizedPath::parse("/").unwrap()),
+        &[HttpMethod::Get, HttpMethod::Post],
+    );
+
+    let rule_a = PolicyCondition::Inspect(InspectionRule {
+        target: InspectionTarget::BoundedBodyPrefix {
+            max_inspect_bytes: 128,
+        },
+        matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("bad_a".to_owned()),
+    });
+    let rule_b = PolicyCondition::Inspect(InspectionRule {
+        target: InspectionTarget::BoundedBodyPrefix {
+            max_inspect_bytes: 128,
+        },
+        matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("bad_b".to_owned()),
+    });
+
+    // 1. Any([rule_a, rule_b]) -> must deny if EITHER matches (not AND).
+    let (any_pol, any_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        100,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "any-hit".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![PolicyCondition::Any(vec![rule_a.clone(), rule_b.clone()])],
+        None,
+    );
+
+    // 2. All([MethodIn([POST]), rule_a]) -> MUST NOT match GET, MUST defer on POST.
+    let (all_pol, all_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        90,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "all-post-hit".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![PolicyCondition::All(vec![
+            PolicyCondition::MethodIn(vec![HttpMethod::Post]),
+            rule_a.clone(),
+        ])],
+        None,
+    );
+
+    // 3. Not(rule_b) wrapped in All([HeaderPresent("x-require-b"), Not(rule_b)]) ->
+    //    denies when header is present AND body does NOT contain "bad_b".
+    let (not_pol, not_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        80,
+        PolicyLifecycleState::Active,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "not-b-hit".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![PolicyCondition::All(vec![
+            PolicyCondition::HeaderPresent("x-require-b".to_owned()),
+            PolicyCondition::Not(Box::new(rule_b)),
+        ])],
+        None,
+    );
+
+    let snap_any = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app.clone()],
+            routes: vec![route.clone()],
+            upstreams: vec![up.clone()],
+            policies: vec![(any_pol.clone(), any_ver)],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let path = NormalizedPath::parse("/items").unwrap();
+    let EvaluationDecision::Forward {
+        body_inspection_rules: any_rules,
+        ..
+    } = evaluate(
+        &snap_any,
+        &EvaluationRequest {
+            host: "api.example.com",
+            path: &path,
+            query: None,
+            method: &HttpMethod::Post,
+            headers: &[],
+            now: ts(150),
+        },
+    )
+    else {
+        panic!("expected Forward");
+    };
+    assert!(matches!(
+        evaluate_body_inspection_policies(&any_rules, b"only bad_b here"),
+        BodyInspectionOutcome::Deny { policy_id, .. } if policy_id == any_pol.id
+    ));
+    assert!(matches!(
+        evaluate_body_inspection_policies(&any_rules, b"clean body"),
+        BodyInspectionOutcome::Allow { .. }
+    ));
+
+    // All([MethodIn([POST]), rule_a]): GET request must NOT defer any body rules.
+    let snap_all = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app.clone()],
+            routes: vec![route.clone()],
+            upstreams: vec![up.clone()],
+            policies: vec![(all_pol.clone(), all_ver)],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let EvaluationDecision::Forward {
+        body_inspection_rules: get_rules,
+        ..
+    } = evaluate(
+        &snap_all,
+        &EvaluationRequest {
+            host: "api.example.com",
+            path: &path,
+            query: None,
+            method: &HttpMethod::Get,
+            headers: &[],
+            now: ts(150),
+        },
+    )
+    else {
+        panic!("expected Forward");
+    };
+    assert!(
+        get_rules.is_empty(),
+        "GET must short-circuit All([MethodIn([POST]), body]) to false"
+    );
+
+    // Not(rule_b): when x-require-b is present, body WITHOUT bad_b is denied; body WITH bad_b is allowed.
+    let snap_not = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies: vec![(not_pol.clone(), not_ver)],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let EvaluationDecision::Forward {
+        body_inspection_rules: not_rules,
+        ..
+    } = evaluate(
+        &snap_not,
+        &EvaluationRequest {
+            host: "api.example.com",
+            path: &path,
+            query: None,
+            method: &HttpMethod::Post,
+            headers: &[("x-require-b", b"1")],
+            now: ts(150),
+        },
+    )
+    else {
+        panic!("expected Forward");
+    };
+    assert!(matches!(
+        evaluate_body_inspection_policies(&not_rules, b"missing marker"),
+        BodyInspectionOutcome::Deny { policy_id, .. } if policy_id == not_pol.id
+    ));
+    assert!(matches!(
+        evaluate_body_inspection_policies(&not_rules, b"contains bad_b"),
+        BodyInspectionOutcome::Allow { .. }
+    ));
 }

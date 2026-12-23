@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod evaluator;
+pub mod inspection;
 pub mod lifecycle;
 pub mod provenance;
 pub mod router;
@@ -13,6 +14,11 @@ pub mod snapshot;
 
 pub use evaluator::{
     AppliedAdvisory, AppliedRateLimit, EvaluationDecision, EvaluationRequest, evaluate,
+};
+pub use inspection::{
+    BodyInspectionAction, BodyInspectionOutcome, BodyInspectionPolicy, CompiledBodyCondition,
+    CompiledInspectionRule, evaluate_body_inspection_policies,
+    evaluate_form_body_inspection_policies, inspect_body_prefix, inspect_request_metadata,
 };
 pub use lifecycle::{
     PolicyConflictError, PolicyLifecycleError, TransitionContext, detect_same_scope_conflicts,

@@ -19,7 +19,7 @@ pub struct RateLimitRequestContext<'a> {
     pub client_ip: IpAddr,
     pub trusted_identity: Option<&'a str>,
     pub trusted_tenant: Option<&'a str>,
-    pub headers: &'a [(&'a str, &'a str)],
+    pub headers: &'a [(&'a str, &'a [u8])],
 }
 
 /// Outcome of evaluating a rate-limit rule.
@@ -178,6 +178,26 @@ impl RateLimiter {
         state.buckets.insert(key, bucket);
         decision
     }
+
+    /// Prunes state for retired policy versions not present in `active_policy_versions`.
+    pub fn prune_inactive(
+        &self,
+        active_policy_versions: &std::collections::HashSet<PolicyVersionId>,
+    ) -> usize {
+        let mut guard = self.rules.lock().expect("rate limiter mutex poisoned");
+        let before = guard.len();
+        guard.retain(|version_id, _| active_policy_versions.contains(version_id));
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns the number of policy versions currently tracked in memory.
+    #[must_use]
+    pub fn tracked_rule_count(&self) -> usize {
+        self.rules
+            .lock()
+            .expect("rate limiter mutex poisoned")
+            .len()
+    }
 }
 
 fn derive_key(
@@ -225,8 +245,23 @@ fn derive_key(
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map_or("__missing__", |(_, v)| *v);
-            let bounded = truncate_utf8(val, max_len);
+                .map(|(_, v)| *v);
+            let bounded = match val {
+                None => "__missing__".to_owned(),
+                Some(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(s) => truncate_utf8(s, max_len).to_owned(),
+                    Err(_) => {
+                        let take = bytes.len().min(max_len);
+                        let mut hex = String::with_capacity(4 + take * 2);
+                        hex.push_str("hex:");
+                        for &b in &bytes[..take] {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut hex, "{b:02x}");
+                        }
+                        hex
+                    }
+                },
+            };
             (
                 format!("hdr:{}:{bounded}", name.to_ascii_lowercase()),
                 RateLimitScope::CustomHeader,

@@ -1,11 +1,15 @@
 //! Deterministic hot-path request & security-policy evaluator (ADR-0003 §2.1).
 
 use ossyra_domain::{
-    AdvisoryAction, ApplicationId, HardEnforcementActionSpec, HttpMethod, NormalizedPath,
-    PathError, PathMatcher, PolicyCondition, PolicyScope, PolicyVersionId, RateLimitKey,
-    RateLimitOverflowPolicy, RouteId, SecurityPolicyId, Timestamp, UpstreamId,
+    AdvisoryAction, ApplicationId, HardEnforcementActionSpec, HttpMethod, MAX_BODY_INSPECT_BYTES,
+    NormalizedPath, PathError, PathMatcher, PolicyCondition, PolicyScope, PolicyVersionId,
+    RateLimitKey, RateLimitOverflowPolicy, RouteId, SecurityPolicyId, Timestamp, UpstreamId,
 };
 
+use crate::inspection::{
+    BodyInspectionAction, BodyInspectionPolicy, CompiledBodyCondition, CompiledInspectionRule,
+    inspect_request_metadata_raw,
+};
 use crate::lifecycle::{host_matches_pattern, path_matches_prefix};
 use crate::provenance::CompiledAction;
 use crate::router::{CompiledRouteMatch, RouteLookupResult};
@@ -16,8 +20,9 @@ use crate::snapshot::{CompiledPolicy, CompiledRuntimeSnapshot};
 pub struct EvaluationRequest<'a> {
     pub host: &'a str,
     pub path: &'a NormalizedPath,
+    pub query: Option<&'a str>,
     pub method: &'a HttpMethod,
-    pub headers: &'a [(&'a str, &'a str)],
+    pub headers: &'a [(&'a str, &'a [u8])],
     pub now: Timestamp,
 }
 
@@ -86,6 +91,8 @@ pub enum EvaluationDecision {
         rewritten_path: NormalizedPath,
         rate_limits: Vec<AppliedRateLimit>,
         advisories: Vec<AppliedAdvisory>,
+        body_inspection_rules: Vec<BodyInspectionPolicy>,
+        max_body_inspect_bytes: usize,
     },
 }
 
@@ -98,6 +105,7 @@ pub fn evaluate(
     let host_lower = req.host.to_ascii_lowercase();
     let mut advisories = Vec::new();
     let mut rate_limits = Vec::new();
+    let mut body_inspection_rules = Vec::new();
 
     // Stage 2: Global Pre-Routing Gate.
     collect_advisories(
@@ -105,11 +113,17 @@ pub fn evaluate(
         &host_lower,
         req,
         &mut advisories,
+        &mut body_inspection_rules,
     );
 
     for policy in &snapshot.global_pinned_emergency {
-        if !policy_matches(policy, &host_lower, req) {
-            continue;
+        match partial_eval_policy(policy, &host_lower, req) {
+            PartialEval::Const(false) => continue,
+            PartialEval::Deferred(body_condition) => {
+                push_deferred_body_policy(policy, body_condition, &mut body_inspection_rules);
+                continue;
+            }
+            PartialEval::Const(true) => {}
         }
         if let CompiledAction::Enforced(enforced) = &policy.action {
             match enforced.action() {
@@ -181,17 +195,49 @@ pub fn evaluate(
     let app_bucket = snapshot.app_policies.get(&matched_route.application_id);
 
     if let Some(bucket) = app_bucket {
-        collect_advisories(&bucket.advisories, &host_lower, req, &mut advisories);
+        collect_advisories(
+            &bucket.advisories,
+            &host_lower,
+            req,
+            &mut advisories,
+            &mut body_inspection_rules,
+        );
     }
     if let Some(bucket) = route_bucket {
-        collect_advisories(&bucket.advisories, &host_lower, req, &mut advisories);
+        collect_advisories(
+            &bucket.advisories,
+            &host_lower,
+            req,
+            &mut advisories,
+            &mut body_inspection_rules,
+        );
     }
 
     // Evaluate terminal access decisions most-specific scope first (first-match-wins).
+    // Policies containing `BoundedBodyPrefix` rules whose non-body conditions match are
+    // deferred into `body_inspection_rules` in exact scope + priority order.
     let winning_terminal = route_bucket
-        .and_then(|b| find_first_matching(&b.terminal, &host_lower, req))
-        .or_else(|| app_bucket.and_then(|b| find_first_matching(&b.terminal, &host_lower, req)))
-        .or_else(|| find_first_matching(&snapshot.global_terminal_policies, &host_lower, req));
+        .and_then(|b| {
+            find_first_matching_or_defer(&b.terminal, &host_lower, req, &mut body_inspection_rules)
+        })
+        .or_else(|| {
+            app_bucket.and_then(|b| {
+                find_first_matching_or_defer(
+                    &b.terminal,
+                    &host_lower,
+                    req,
+                    &mut body_inspection_rules,
+                )
+            })
+        })
+        .or_else(|| {
+            find_first_matching_or_defer(
+                &snapshot.global_terminal_policies,
+                &host_lower,
+                req,
+                &mut body_inspection_rules,
+            )
+        });
 
     let mut target_upstream_id = matched_route.upstream_id;
 
@@ -261,6 +307,13 @@ pub fn evaluate(
     };
 
     // Stage 6: Allowlisted UpstreamId Selection.
+    let max_body_inspect_bytes = body_inspection_rules
+        .iter()
+        .map(|p| p.body_condition.max_inspect_bytes())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_BODY_INSPECT_BYTES);
+
     EvaluationDecision::Forward {
         route_id: matched_route.route_id,
         application_id: matched_route.application_id,
@@ -268,6 +321,8 @@ pub fn evaluate(
         rewritten_path,
         rate_limits,
         advisories,
+        body_inspection_rules,
+        max_body_inspect_bytes,
     }
 }
 
@@ -322,14 +377,22 @@ fn apply_path_rewrite(
     }
 }
 
-fn find_first_matching<'a>(
+fn find_first_matching_or_defer<'a>(
     policies: &'a [CompiledPolicy],
     host_lower: &str,
     req: &EvaluationRequest<'_>,
+    deferred: &mut Vec<BodyInspectionPolicy>,
 ) -> Option<&'a CompiledPolicy> {
-    policies
-        .iter()
-        .find(|policy| policy_matches(policy, host_lower, req))
+    for policy in policies {
+        match partial_eval_policy(policy, host_lower, req) {
+            PartialEval::Const(true) => return Some(policy),
+            PartialEval::Const(false) => {}
+            PartialEval::Deferred(body_condition) => {
+                push_deferred_body_policy(policy, body_condition, deferred);
+            }
+        }
+    }
+    None
 }
 
 fn collect_rate_limits(
@@ -372,10 +435,16 @@ fn collect_advisories(
     host_lower: &str,
     req: &EvaluationRequest<'_>,
     out: &mut Vec<AppliedAdvisory>,
+    deferred_body: &mut Vec<BodyInspectionPolicy>,
 ) {
     for policy in policies {
-        if !policy_matches(policy, host_lower, req) {
-            continue;
+        match partial_eval_policy(policy, host_lower, req) {
+            PartialEval::Const(false) => continue,
+            PartialEval::Deferred(body_condition) => {
+                push_deferred_body_policy(policy, body_condition, deferred_body);
+                continue;
+            }
+            PartialEval::Const(true) => {}
         }
         if let CompiledAction::Advisory(action) = &policy.action {
             out.push(AppliedAdvisory {
@@ -388,21 +457,140 @@ fn collect_advisories(
     }
 }
 
-fn policy_matches(policy: &CompiledPolicy, host_lower: &str, req: &EvaluationRequest<'_>) -> bool {
+enum PartialEval {
+    Const(bool),
+    Deferred(CompiledBodyCondition),
+}
+
+fn policy_time_window_active(policy: &CompiledPolicy, now: Timestamp) -> bool {
     if let Some(from) = policy.effective_from
-        && req.now < from
+        && now < from
     {
         return false;
     }
     if let Some(until) = policy.expires_at
-        && req.now >= until
+        && now >= until
     {
         return false;
     }
-    policy
-        .conditions
-        .iter()
-        .all(|cond| eval_condition(cond, host_lower, req))
+    true
+}
+
+fn partial_eval_policy(
+    policy: &CompiledPolicy,
+    host_lower: &str,
+    req: &EvaluationRequest<'_>,
+) -> PartialEval {
+    if !policy_time_window_active(policy, req.now) {
+        return PartialEval::Const(false);
+    }
+    partial_eval_all(&policy.conditions, host_lower, req)
+}
+
+fn partial_eval_all(
+    conditions: &[PolicyCondition],
+    host_lower: &str,
+    req: &EvaluationRequest<'_>,
+) -> PartialEval {
+    let mut deferred = Vec::new();
+    for cond in conditions {
+        match partial_eval_condition(cond, host_lower, req) {
+            PartialEval::Const(false) => return PartialEval::Const(false),
+            PartialEval::Const(true) => {}
+            PartialEval::Deferred(body_cond) => deferred.push(body_cond),
+        }
+    }
+    match deferred.len() {
+        0 => PartialEval::Const(true),
+        1 => PartialEval::Deferred(deferred.pop().expect("len == 1")),
+        _ => PartialEval::Deferred(CompiledBodyCondition::All(deferred)),
+    }
+}
+
+fn partial_eval_condition(
+    cond: &PolicyCondition,
+    host_lower: &str,
+    req: &EvaluationRequest<'_>,
+) -> PartialEval {
+    match cond {
+        PolicyCondition::All(inner) => partial_eval_all(inner, host_lower, req),
+        PolicyCondition::Any(inner) => {
+            let mut deferred = Vec::new();
+            for c in inner {
+                match partial_eval_condition(c, host_lower, req) {
+                    PartialEval::Const(true) => return PartialEval::Const(true),
+                    PartialEval::Const(false) => {}
+                    PartialEval::Deferred(body_cond) => deferred.push(body_cond),
+                }
+            }
+            match deferred.len() {
+                0 => PartialEval::Const(false),
+                1 => PartialEval::Deferred(deferred.pop().expect("len == 1")),
+                _ => PartialEval::Deferred(CompiledBodyCondition::Any(deferred)),
+            }
+        }
+        PolicyCondition::Not(inner) => match partial_eval_condition(inner, host_lower, req) {
+            PartialEval::Const(b) => PartialEval::Const(!b),
+            PartialEval::Deferred(body_cond) => {
+                PartialEval::Deferred(CompiledBodyCondition::Not(Box::new(body_cond)))
+            }
+        },
+        PolicyCondition::Inspect(rule) if rule.body_inspect_bytes().is_some() => {
+            match CompiledInspectionRule::compile(rule.clone()) {
+                Ok(compiled) => PartialEval::Deferred(CompiledBodyCondition::Rule(compiled)),
+                Err(_) => PartialEval::Const(false),
+            }
+        }
+        _ => PartialEval::Const(eval_condition(cond, host_lower, req)),
+    }
+}
+
+fn push_deferred_body_policy(
+    policy: &CompiledPolicy,
+    body_condition: CompiledBodyCondition,
+    out: &mut Vec<BodyInspectionPolicy>,
+) {
+    let action = match &policy.action {
+        CompiledAction::Advisory(adv) => BodyInspectionAction::Advisory(adv.clone()),
+        CompiledAction::Enforced(enforced) => match enforced.action() {
+            HardEnforcementActionSpec::Deny {
+                status_code,
+                reason_code,
+                pinned_emergency,
+            } => BodyInspectionAction::Deny {
+                status_code: *status_code,
+                reason_code: reason_code.clone(),
+                pinned_emergency: *pinned_emergency,
+            },
+            HardEnforcementActionSpec::TemporaryRestriction {
+                duration_secs,
+                reason_code,
+                pinned_emergency,
+            } => BodyInspectionAction::TemporaryRestriction {
+                duration_secs: *duration_secs,
+                reason_code: reason_code.clone(),
+                pinned_emergency: *pinned_emergency,
+            },
+            HardEnforcementActionSpec::Allow
+            | HardEnforcementActionSpec::RateLimit { .. }
+            | HardEnforcementActionSpec::RerouteToPool { .. } => return,
+        },
+    };
+    out.push(BodyInspectionPolicy {
+        policy_id: policy.policy_id,
+        version_id: policy.version_id,
+        scope: policy.scope.clone(),
+        priority: policy.priority,
+        body_condition,
+        action,
+    });
+}
+
+fn policy_matches(policy: &CompiledPolicy, host_lower: &str, req: &EvaluationRequest<'_>) -> bool {
+    matches!(
+        partial_eval_policy(policy, host_lower, req),
+        PartialEval::Const(true)
+    )
 }
 
 fn eval_condition(cond: &PolicyCondition, host_lower: &str, req: &EvaluationRequest<'_>) -> bool {
@@ -421,6 +609,9 @@ fn eval_condition(cond: &PolicyCondition, host_lower: &str, req: &EvaluationRequ
         PolicyCondition::HeaderEquals { name, value } => req
             .headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value),
+            .any(|(k, v)| k.eq_ignore_ascii_case(name) && *v == value.as_bytes()),
+        PolicyCondition::Inspect(rule) => {
+            inspect_request_metadata_raw(rule, req.path.as_str(), req.query, req.headers)
+        }
     }
 }
