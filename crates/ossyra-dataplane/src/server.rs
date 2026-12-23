@@ -1,14 +1,19 @@
 //! Production edge reverse-proxy server wiring `SnapshotReader`, `ossyra-policy`, `RateLimiter`,
 //! `UpstreamPoolManager`, `UpstreamTransportPool`, and non-blocking `TelemetryEmitter`.
 
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode, Uri, Version, header};
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
@@ -17,12 +22,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use ossyra_domain::{
     AdvisoryAction, ApplicationId, ForwardedHeaderStrategy, HttpMethod, ListenerId, ListenerLimits,
-    ListenerTimeouts, NormalizedPath, Provenance, RouteId, SecurityEventCategory, SecurityEventId,
-    Severity, SsrfPolicy, Timestamp,
+    ListenerTimeouts, MAX_BODY_INSPECT_BYTES, NormalizedPath, PolicyScope, PolicyVersionId,
+    Provenance, RouteId, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
+    UpstreamId,
 };
 use ossyra_policy::{
-    AppliedAdvisory, AppliedRateLimit, EvaluationDecision, EvaluationRequest, SnapshotReader,
-    evaluate,
+    AppliedAdvisory, AppliedRateLimit, BodyInspectionAction, BodyInspectionOutcome,
+    EvaluationDecision, EvaluationRequest, SnapshotReader, evaluate,
+    evaluate_body_inspection_policies, evaluate_form_body_inspection_policies,
 };
 use ossyra_telemetry::{
     DataPlaneHealthView, PolicyDecisionAction, RedactionRules, SecurityEvent, TelemetryEmitter,
@@ -40,8 +47,8 @@ use crate::http_hygiene::{StrictH1Io, sanitize_response_headers, validate_and_sa
 use crate::rate_limit::{RateLimitDecision, RateLimitRequestContext, RateLimiter};
 use crate::tls::{ConnectionContext, canonicalize_hostname, validate_sni_host_match};
 use crate::transport::{
-    BoxBody, DnsResolver, IdleTimeoutBody, SystemDnsResolver, TransportError, UpstreamTransport,
-    UpstreamTransportPool,
+    BodyIdleTimeoutError, BoxBody, BoxError, DnsResolver, IdleTimeoutBody, SystemDnsResolver,
+    TransportError, UpstreamTransport, UpstreamTransportPool,
 };
 use crate::upstream_pool::{UpstreamPoolError, UpstreamPoolManager};
 
@@ -165,6 +172,8 @@ struct SharedState {
     redaction_rules: RedactionRules,
     metrics: Arc<TelemetryMetrics>,
     health: Arc<DataPlaneHealthView>,
+    last_pruned_generation: AtomicU64,
+    prune_lock: Mutex<()>,
 }
 
 /// Production edge data-plane server.
@@ -209,6 +218,8 @@ impl DataPlaneServer {
             redaction_rules: config.redaction_rules,
             metrics,
             health,
+            last_pruned_generation: AtomicU64::new(initial_gen),
+            prune_lock: Mutex::new(()),
         });
 
         let tls_mode = config.tls;
@@ -436,6 +447,7 @@ async fn handle_request(
     let snapshot = state.snapshots.load();
     let snapshot_gen = snapshot.metadata.generation;
     state.health.set_snapshot_generation(snapshot_gen);
+    maybe_prune_for_generation(&state, snapshot_gen);
 
     let raw_path_and_query = req
         .uri()
@@ -533,24 +545,28 @@ async fn handle_request(
         },
     };
 
-    // Snapshot headers for policy & rate-limit evaluation.
-    let header_pairs: Vec<(String, String)> = req
+    // Snapshot raw header bytes (preserving obs-text >= 0x80 so policy inspection & rate limits
+    // can never be bypassed by appending non-UTF8 bytes).
+    let mut header_pairs: Vec<(String, Vec<u8>)> = req
         .headers()
         .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_owned(), s.to_owned()))
-        })
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
         .collect();
-    let header_refs: Vec<(&str, &str)> = header_pairs
+    // HTTP/2 carries the host in `:authority`; rules on `Host` must see it too.
+    if !req.headers().contains_key(header::HOST)
+        && let Some(authority) = req.uri().authority()
+    {
+        header_pairs.push(("host".to_owned(), authority.as_str().as_bytes().to_vec()));
+    }
+    let header_refs: Vec<(&str, &[u8])> = header_pairs
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
 
     let eval_req = EvaluationRequest {
         host: &canonical_host,
         path: &normalized_path,
+        query: raw_query.as_deref(),
         method: &domain_method,
         headers: &header_refs,
         now: now_ts,
@@ -560,9 +576,13 @@ async fn handle_request(
     let decision = evaluate(&snapshot, &eval_req);
 
     let redacted_path = RedactionRules::strip_query_string(&raw_path_and_query).to_owned();
+    let lossy_headers: Vec<(String, String)> = header_pairs
+        .iter()
+        .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
+        .collect();
     let redacted_headers = state
         .redaction_rules
-        .redact_headers(header_refs.iter().copied());
+        .redact_headers(lossy_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     let mut matched_app_id = None;
     let mut matched_route_id = None;
@@ -744,6 +764,8 @@ async fn handle_request(
             rewritten_path,
             rate_limits,
             advisories,
+            body_inspection_rules,
+            max_body_inspect_bytes,
         } => {
             matched_app_id = Some(application_id);
             matched_route_id = Some(route_id);
@@ -767,9 +789,16 @@ async fn handle_request(
                 trusted_tenant: None,
                 headers: &header_refs,
             };
+            // ADR-0003 §2.1: Enforce Stage 2 Global rate limits first, then run deferred
+            // bounded body-prefix inspection, and only charge Application/Route rate-limit
+            // buckets if body inspection allows the request.
+            let (global_rate_limits, scoped_rate_limits): (Vec<_>, Vec<_>) = rate_limits
+                .into_iter()
+                .partition(|r| matches!(r.scope, PolicyScope::Global));
+
             if let Some(retry_after) = enforce_rate_limits(
                 &state,
-                &rate_limits,
+                &global_rate_limits,
                 &rl_ctx,
                 started,
                 now_ts,
@@ -778,21 +807,218 @@ async fn handle_request(
             ) {
                 rate_limited_response(retry_after, downstream_version)
             } else {
-                state
-                    .metrics
-                    .record_policy_decision(PolicyDecisionAction::Allow);
-                forward_to_upstream(
-                    req,
-                    downstream_version,
-                    &snapshot,
-                    upstream_id,
-                    &rewritten_path,
-                    raw_query.as_deref(),
-                    &state,
-                    h1_rejected,
-                    started,
-                )
-                .await
+                let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
+                let req_is_form = req
+                    .headers()
+                    .get_all(header::CONTENT_TYPE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| {
+                        v.trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("application/x-www-form-urlencoded")
+                    });
+                let is_compressed = req
+                    .headers()
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+                let boxed_req =
+                    req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
+
+                let is_form = req_is_form;
+                // Observe-only rules must never change what happens to a request.
+                let enforces_on_body = body_inspection_rules
+                    .iter()
+                    .any(|p| !matches!(p.action, BodyInspectionAction::Advisory(_)));
+                let peek_deadline = if enforces_on_body {
+                    body_stall
+                } else {
+                    Duration::MAX
+                };
+                let inspected_req = if enforces_on_body
+                    && max_body_inspect_bytes > 0
+                    && is_compressed
+                    && !boxed_req.body().is_end_stream()
+                {
+                    state
+                        .metrics
+                        .record_policy_decision(PolicyDecisionAction::Deny);
+                    let _ = state.telemetry.try_emit_security(SecurityEvent {
+                        id: SecurityEventId::new(),
+                        timestamp: now_ts,
+                        category: SecurityEventCategory::PolicyViolation,
+                        severity: Severity::Medium,
+                        provenance: Provenance::Declared,
+                        listener_id: Some(state.listener_id),
+                        application_id: Some(application_id),
+                        route_id: Some(route_id),
+                        policy_id: None,
+                        policy_version_id: None,
+                        action: "deny".to_owned(),
+                        reason: "uninspectable-content-encoding".to_owned(),
+                        path: Some(redacted_path.clone()),
+                        snapshot_generation: snapshot_gen,
+                    });
+                    Err(reject_response(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        downstream_version,
+                    ))
+                } else if !body_inspection_rules.is_empty() && max_body_inspect_bytes > 0 {
+                    let inspect_cap = max_body_inspect_bytes.min(MAX_BODY_INSPECT_BYTES);
+                    match tokio::time::timeout(
+                        peek_deadline,
+                        peek_bounded_body_prefix(boxed_req, inspect_cap),
+                    )
+                    .await
+                    .unwrap_or(Err(BodyPeekError::ClientTimeout))
+                    {
+                        Ok((prefix_bytes, replayed_req)) => {
+                            let evaluate_body = if is_form {
+                                evaluate_form_body_inspection_policies
+                            } else {
+                                evaluate_body_inspection_policies
+                            };
+                            match evaluate_body(&body_inspection_rules, &prefix_bytes) {
+                                BodyInspectionOutcome::Allow { advisories } => {
+                                    emit_body_advisories(
+                                        &state,
+                                        advisories,
+                                        now_ts,
+                                        Some(application_id),
+                                        Some(route_id),
+                                        &redacted_path,
+                                        snapshot_gen,
+                                    );
+                                    Ok(replayed_req)
+                                }
+                                BodyInspectionOutcome::Deny {
+                                    status_code,
+                                    reason_code,
+                                    policy_id,
+                                    version_id,
+                                    advisories,
+                                    ..
+                                } => {
+                                    emit_body_advisories(
+                                        &state,
+                                        advisories,
+                                        now_ts,
+                                        Some(application_id),
+                                        Some(route_id),
+                                        &redacted_path,
+                                        snapshot_gen,
+                                    );
+                                    state
+                                        .metrics
+                                        .record_policy_decision(PolicyDecisionAction::Deny);
+                                    let _ = state.telemetry.try_emit_security(SecurityEvent {
+                                        id: SecurityEventId::new(),
+                                        timestamp: now_ts,
+                                        category: SecurityEventCategory::PolicyViolation,
+                                        severity: Severity::Medium,
+                                        provenance: Provenance::Declared,
+                                        listener_id: Some(state.listener_id),
+                                        application_id: Some(application_id),
+                                        route_id: Some(route_id),
+                                        policy_id: Some(policy_id),
+                                        policy_version_id: Some(version_id),
+                                        action: "deny".to_owned(),
+                                        reason: reason_code,
+                                        path: Some(redacted_path.clone()),
+                                        snapshot_generation: snapshot_gen,
+                                    });
+                                    let status = StatusCode::from_u16(status_code)
+                                        .unwrap_or(StatusCode::FORBIDDEN);
+                                    Err(reject_response(status, downstream_version))
+                                }
+                                BodyInspectionOutcome::TemporaryRestriction {
+                                    reason_code,
+                                    policy_id,
+                                    version_id,
+                                    advisories,
+                                    ..
+                                } => {
+                                    emit_body_advisories(
+                                        &state,
+                                        advisories,
+                                        now_ts,
+                                        Some(application_id),
+                                        Some(route_id),
+                                        &redacted_path,
+                                        snapshot_gen,
+                                    );
+                                    state.metrics.record_policy_decision(
+                                        PolicyDecisionAction::TemporaryRestriction,
+                                    );
+                                    let _ = state.telemetry.try_emit_security(SecurityEvent {
+                                        id: SecurityEventId::new(),
+                                        timestamp: now_ts,
+                                        category: SecurityEventCategory::PolicyViolation,
+                                        severity: Severity::High,
+                                        provenance: Provenance::Declared,
+                                        listener_id: Some(state.listener_id),
+                                        application_id: Some(application_id),
+                                        route_id: Some(route_id),
+                                        policy_id: Some(policy_id),
+                                        policy_version_id: Some(version_id),
+                                        action: "temporary_restriction".to_owned(),
+                                        reason: reason_code,
+                                        path: Some(redacted_path.clone()),
+                                        snapshot_generation: snapshot_gen,
+                                    });
+                                    Err(reject_response(StatusCode::FORBIDDEN, downstream_version))
+                                }
+                            }
+                        }
+                        Err(BodyPeekError::ClientTimeout) => Err(reject_response(
+                            StatusCode::REQUEST_TIMEOUT,
+                            downstream_version,
+                        )),
+                        Err(BodyPeekError::ClientReadError) => {
+                            let status = h1_rejected
+                                .as_ref()
+                                .and_then(|r| r.lock().expect("rejected lock").take())
+                                .unwrap_or(StatusCode::BAD_REQUEST);
+                            Err(reject_response(status, downstream_version))
+                        }
+                    }
+                } else {
+                    Ok(boxed_req)
+                };
+
+                match inspected_req {
+                    Ok(ready_req) => {
+                        if let Some(retry_after) = enforce_rate_limits(
+                            &state,
+                            &scoped_rate_limits,
+                            &rl_ctx,
+                            started,
+                            now_ts,
+                            &redacted_path,
+                            snapshot_gen,
+                        ) {
+                            rate_limited_response(retry_after, downstream_version)
+                        } else {
+                            state
+                                .metrics
+                                .record_policy_decision(PolicyDecisionAction::Allow);
+                            forward_to_upstream(
+                                ready_req,
+                                downstream_version,
+                                &snapshot,
+                                upstream_id,
+                                &rewritten_path,
+                                raw_query.as_deref(),
+                                &state,
+                                h1_rejected,
+                                started,
+                            )
+                            .await
+                        }
+                    }
+                    Err(blocked_resp) => blocked_resp,
+                }
             }
         }
     };
@@ -822,7 +1048,7 @@ async fn handle_request(
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_to_upstream(
-    mut req: Request<Incoming>,
+    mut boxed_req: Request<BoxBody>,
     downstream_version: Version,
     snapshot: &ossyra_policy::CompiledRuntimeSnapshot,
     upstream_id: ossyra_domain::UpstreamId,
@@ -880,10 +1106,7 @@ async fn forward_to_upstream(
     let Ok(uri) = new_pq.parse::<Uri>() else {
         return reject_response(StatusCode::BAD_REQUEST, downstream_version);
     };
-    *req.uri_mut() = uri;
-
-    let body_stall = Duration::from_millis(state.timeouts.body_stall_ms);
-    let boxed_req = req.map(|b| IdleTimeoutBody::downstream(b, body_stall).boxed_unsync());
+    *boxed_req.uri_mut() = uri;
 
     match transport.send(boxed_req).await {
         Ok(mut resp) => {
@@ -936,6 +1159,182 @@ async fn forward_to_upstream(
     }
 }
 
+/// Hard cap on empty frames read during bounded body-prefix peeking. Data frames are bounded by
+/// their bytes.
+const MAX_PREFIX_PEEK_FRAMES: usize = 1024;
+
+fn maybe_prune_for_generation(state: &SharedState, snapshot_gen: u64) {
+    if snapshot_gen <= state.last_pruned_generation.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = state.prune_lock.lock().expect("prune lock poisoned");
+    let latest = state.snapshots.load();
+    let latest_gen = latest.metadata.generation;
+    if latest_gen <= state.last_pruned_generation.load(Ordering::Acquire) {
+        return;
+    }
+    let active_versions: HashSet<PolicyVersionId> =
+        latest.metadata.policy_versions.values().copied().collect();
+    let _ = state.rate_limiter.prune_inactive(&active_versions);
+    let active_pools = UpstreamTransportPool::active_keys_for_snapshot(&latest);
+    let _ = state.transport_pool.prune_inactive(&active_pools);
+    let active_upstreams: HashSet<UpstreamId> = latest.upstreams.keys().copied().collect();
+    let _ = state.pool_mgr.prune_inactive(&active_upstreams);
+    state
+        .last_pruned_generation
+        .store(latest_gen, Ordering::Release);
+}
+
+#[derive(Debug)]
+enum BodyPeekError {
+    ClientTimeout,
+    ClientReadError,
+}
+
+/// Streaming body wrapper that replays bounded peeked frames and then seamlessly streams
+/// the remaining live request body without buffering the full payload in memory.
+struct PrefixReplayBody {
+    buffered: VecDeque<Frame<Bytes>>,
+    rest: Option<BoxBody>,
+}
+
+impl Body for PrefixReplayBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(frame) = self.buffered.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        let Some(rest) = self.rest.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let poll = Pin::new(rest).poll_frame(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.rest = None;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.buffered.is_empty() && self.rest.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let buffered_bytes: u64 = self
+            .buffered
+            .iter()
+            .filter_map(|f| f.data_ref().map(|d| d.len() as u64))
+            .sum();
+        let Some(rest) = &self.rest else {
+            return SizeHint::with_exact(buffered_bytes);
+        };
+        let mut hint = rest.size_hint();
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(buffered_bytes));
+        }
+        let lower = hint.lower().saturating_add(buffered_bytes);
+        hint.set_lower(lower);
+        hint
+    }
+}
+
+async fn peek_bounded_body_prefix(
+    req: Request<BoxBody>,
+    max_inspect_bytes: usize,
+) -> Result<(Vec<u8>, Request<BoxBody>), BodyPeekError> {
+    let cap = max_inspect_bytes.min(MAX_BODY_INSPECT_BYTES);
+    let (parts, mut body) = req.into_parts();
+    let mut inspect_buf = Vec::with_capacity(cap.min(4096));
+    // Data is copied into one buffer, so many tiny frames cost no more than their bytes.
+    let mut data_buf = Vec::with_capacity(cap.min(4096));
+    let mut other_frames = VecDeque::new();
+    let mut empty_frames = 0usize;
+    let mut reached_eof = false;
+
+    while inspect_buf.len() < cap {
+        match body.frame().await {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) if data.is_empty() => {
+                    empty_frames += 1;
+                    if empty_frames > MAX_PREFIX_PEEK_FRAMES {
+                        return Err(BodyPeekError::ClientReadError);
+                    }
+                }
+                Ok(data) => {
+                    let take = (cap - inspect_buf.len()).min(data.len());
+                    inspect_buf.extend_from_slice(&data[..take]);
+                    data_buf.extend_from_slice(&data);
+                }
+                Err(trailers) => {
+                    other_frames.push_back(trailers);
+                    reached_eof = true;
+                    break;
+                }
+            },
+            Some(Err(err)) => {
+                if err.downcast_ref::<BodyIdleTimeoutError>().is_some() {
+                    return Err(BodyPeekError::ClientTimeout);
+                }
+                return Err(BodyPeekError::ClientReadError);
+            }
+            None => {
+                reached_eof = true;
+                break;
+            }
+        }
+    }
+
+    let mut buffered = VecDeque::new();
+    if !data_buf.is_empty() {
+        buffered.push_back(Frame::data(Bytes::from(data_buf)));
+    }
+    buffered.append(&mut other_frames);
+    let replayed = PrefixReplayBody {
+        buffered,
+        rest: (!reached_eof).then_some(body),
+    }
+    .boxed_unsync();
+    Ok((inspect_buf, Request::from_parts(parts, replayed)))
+}
+
+fn emit_body_advisories(
+    state: &SharedState,
+    advisories: Vec<(
+        ossyra_domain::SecurityPolicyId,
+        PolicyVersionId,
+        ossyra_domain::PolicyScope,
+        AdvisoryAction,
+    )>,
+    now_ts: Timestamp,
+    application_id: Option<ApplicationId>,
+    route_id: Option<RouteId>,
+    redacted_path: &str,
+    snapshot_gen: u64,
+) {
+    let converted = advisories
+        .into_iter()
+        .map(|(policy_id, version_id, scope, action)| AppliedAdvisory {
+            policy_id,
+            version_id,
+            scope,
+            action,
+        })
+        .collect();
+    emit_advisories(
+        state,
+        converted,
+        now_ts,
+        application_id,
+        route_id,
+        redacted_path,
+        snapshot_gen,
+    );
+}
+
 fn emit_advisories(
     state: &SharedState,
     advisories: Vec<AppliedAdvisory>,
@@ -949,23 +1348,44 @@ fn emit_advisories(
         state
             .metrics
             .record_policy_decision(PolicyDecisionAction::Advisory);
-        if let AdvisoryAction::EmitSecurityEvent { category, severity } = adv.action {
-            let _ = state.telemetry.try_emit_security(SecurityEvent {
-                id: SecurityEventId::new(),
-                timestamp: now_ts,
-                category,
-                severity,
-                provenance: Provenance::Observed,
-                listener_id: Some(state.listener_id),
-                application_id,
-                route_id,
-                policy_id: Some(adv.policy_id),
-                policy_version_id: Some(adv.version_id),
-                action: "advisory".to_owned(),
-                reason: "policy_advisory".to_owned(),
-                path: Some(redacted_path.to_owned()),
-                snapshot_generation: snapshot_gen,
-            });
+        match adv.action {
+            AdvisoryAction::EmitSecurityEvent { category, severity } => {
+                let _ = state.telemetry.try_emit_security(SecurityEvent {
+                    id: SecurityEventId::new(),
+                    timestamp: now_ts,
+                    category,
+                    severity,
+                    provenance: Provenance::Observed,
+                    listener_id: Some(state.listener_id),
+                    application_id,
+                    route_id,
+                    policy_id: Some(adv.policy_id),
+                    policy_version_id: Some(adv.version_id),
+                    action: "advisory".to_owned(),
+                    reason: "policy_advisory".to_owned(),
+                    path: Some(redacted_path.to_owned()),
+                    snapshot_generation: snapshot_gen,
+                });
+            }
+            AdvisoryAction::ShadowEvaluate { .. } => {
+                let _ = state.telemetry.try_emit_security(SecurityEvent {
+                    id: SecurityEventId::new(),
+                    timestamp: now_ts,
+                    category: SecurityEventCategory::PolicyViolation,
+                    severity: Severity::Low,
+                    provenance: Provenance::Observed,
+                    listener_id: Some(state.listener_id),
+                    application_id,
+                    route_id,
+                    policy_id: Some(adv.policy_id),
+                    policy_version_id: Some(adv.version_id),
+                    action: "shadow_evaluate".to_owned(),
+                    reason: "policy_shadow_advisory".to_owned(),
+                    path: Some(redacted_path.to_owned()),
+                    snapshot_generation: snapshot_gen,
+                });
+            }
+            AdvisoryAction::ObserveOnly | AdvisoryAction::EnhancedMonitoring { .. } => {}
         }
     }
 }
@@ -1051,4 +1471,55 @@ fn reject_response(status: StatusCode, version: Version) -> Response<BoxBody> {
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FrameFloodBody {
+        frames: VecDeque<Frame<Bytes>>,
+    }
+
+    impl Body for FrameFloodBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.frames.pop_front().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_bounded_body_prefix_caps_frame_count_and_skips_empty_frames() {
+        // 1. Exceeding MAX_PREFIX_PEEK_FRAMES with zero-length frames MUST fail closed.
+        let flood_frames: VecDeque<Frame<Bytes>> = (0..=MAX_PREFIX_PEEK_FRAMES)
+            .map(|_| Frame::data(Bytes::new()))
+            .collect();
+        let req = Request::new(
+            FrameFloodBody {
+                frames: flood_frames,
+            }
+            .boxed_unsync(),
+        );
+        let res = peek_bounded_body_prefix(req, 1024).await;
+        assert!(matches!(res, Err(BodyPeekError::ClientReadError)));
+
+        // 2. Empty frames interleaved with real data under the frame cap are skipped and data replays intact.
+        let mut mixed = VecDeque::new();
+        for _ in 0..10 {
+            mixed.push_back(Frame::data(Bytes::new()));
+        }
+        mixed.push_back(Frame::data(Bytes::from_static(b"hello ")));
+        mixed.push_back(Frame::data(Bytes::new()));
+        mixed.push_back(Frame::data(Bytes::from_static(b"world")));
+        let req2 = Request::new(FrameFloodBody { frames: mixed }.boxed_unsync());
+        let (prefix, replayed_req) = peek_bounded_body_prefix(req2, 64).await.unwrap();
+        assert_eq!(prefix, b"hello world");
+        let collected = replayed_req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&collected[..], b"hello world");
+    }
 }

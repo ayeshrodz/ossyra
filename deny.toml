@@ -27,6 +27,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Internal crates depend on each other by path and are never published.
+allow-wildcard-paths = true
 deny = [
     { crate = "openssl-sys", reason = "Single TLS/crypto provider policy (D-07): use rustls with aws-lc-rs." },
     # `cargo tree -i ring` confirms `ring` is NOT compiled or linked; `rustls-webpki`

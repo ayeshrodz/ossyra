@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ossyra console</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1>Ossyra</h1>
+  <span id="state" class="pill">connecting</span>
+</header>
+
+<form id="login" hidden>
+  <label for="token">Admin token (contents of <code>admin.token</code>)</label>
+  <input id="token" type="password" autocomplete="off" required>
+  <button>Sign in</button>
+</form>
+
+<main id="app" hidden>
+  <p id="message" role="status"></p>
+
+  <section class="cards" id="cards"></section>
+
+  <section>
+    <h2>Block requests</h2>
+    <form id="rule">
+      <label>Name <input id="rule-name" required maxlength="80" placeholder="Block SQL injection"></label>
+      <label>Look in
+        <select id="rule-target">
+          <option value="query">Query string</option>
+          <option value="path">Path</option>
+          <option value="header">Header</option>
+          <option value="body">Request body (first 64 KiB)</option>
+        </select>
+      </label>
+      <label id="rule-header-label" hidden>Header name <input id="rule-header" maxlength="64" placeholder="User-Agent"></label>
+      <label>Contains (ignores case) <input id="rule-pattern" required maxlength="256" placeholder="union select"></label>
+      <button>Block it</button>
+    </form>
+    <table><thead><tr><th>Rule</th><th>State</th><th></th></tr></thead><tbody id="policies"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Recent security events</h2>
+    <table><thead><tr><th>Time</th><th>Severity</th><th>Action</th><th>Path</th><th>Reason</th></tr></thead><tbody id="events"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Routes</h2>
+    <table><thead><tr><th>Name</th><th>Path</th><th>Methods</th><th>Sends to</th></tr></thead><tbody id="routes"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Audit trail <small id="chain"></small></h2>
+    <table><thead><tr><th>#</th><th>Time</th><th>Who</th><th>What</th></tr></thead><tbody id="audit"></tbody></table>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

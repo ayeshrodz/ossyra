@@ -75,6 +75,11 @@ impl NormalizedPath {
             i += 1;
         }
 
+        // RFC 3986 §6.2.2: an escaped unreserved character is the same path as the character, so
+        // routing and inspection must see one spelling. Other escapes keep upper-case hex.
+        let canonical_escapes = normalize_escapes(raw)?;
+        let raw = canonical_escapes.as_str();
+
         let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..");
         let mut stack: Vec<&str> = Vec::new();
         for seg in raw[1..].split('/') {
@@ -115,6 +120,24 @@ impl NormalizedPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn normalize_escapes(raw: &str) -> Result<String, PathError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let bytes = rest.as_bytes();
+        let decoded = (hex_nibble(bytes[at + 1])? << 4) | hex_nibble(bytes[at + 2])?;
+        if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(decoded));
+        } else {
+            out.push_str(&format!("%{decoded:02X}"));
+        }
+        rest = &rest[at + 3..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn hex_nibble(b: u8) -> Result<u8, PathError> {
@@ -196,6 +219,21 @@ mod tests {
             NormalizedPath::parse("/a/b/c/.").unwrap().as_str(),
             "/a/b/c/"
         );
+    }
+
+    #[test]
+    fn decodes_unreserved_escapes_so_equivalent_paths_are_one_path() {
+        for (raw, canonical) in [
+            ("/%61dmin", "/admin"),
+            ("/ad%6Din/%7Eme", "/admin/~me"),
+            ("/a/%2E%2E/b", "/b"),
+            ("/x%3ay%2fz", "/x%3Ay%2Fz"),
+        ] {
+            let path = NormalizedPath::parse_with_encoded_slash_opt_in(raw).unwrap();
+            assert_eq!(path.as_str(), canonical, "{raw}");
+        }
+        // Decoding happens once: `%2561` stays an escaped percent sign.
+        assert_eq!(NormalizedPath::parse("/%2561").unwrap().as_str(), "/%2561");
     }
 
     #[test]
