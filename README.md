@@ -67,6 +67,8 @@ The starter listener speaks HTTP/1.1. To also offer HTTP/2 over TLS, set
 
 ## Not there yet
 
+- No cap on concurrent connections, and idle HTTP/2 connections are not timed out, so a client
+  that keeps opening connections can deny service while it does.
 - Health checks only open a TCP connection; they do not request an HTTP path.
 - No automatic canary rollback or incident grouping.
 - OpenAPI import and drift detection exist as a library, not yet in the console or API.

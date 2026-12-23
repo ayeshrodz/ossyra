@@ -196,8 +196,11 @@ impl AdminServer {
                         tokio::select! {
                             () = loop_cancel.cancelled() => break,
                             res = listener.accept() => {
+                                // Accept errors such as running out of descriptors are transient: back off and
+                                // keep the listener, rather than closing it until restart.
                                 let Ok((stream, _peer)) = res else {
-                                    break;
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    continue;
                                 };
                                 let uid = match verify_unix_peer_uid(&stream, expected_uid) {
                                     Ok(uid) => uid,
@@ -244,8 +247,11 @@ impl AdminServer {
                         tokio::select! {
                             () = loop_cancel.cancelled() => break,
                             res = listener.accept() => {
+                                // Accept errors such as running out of descriptors are transient: back off and
+                                // keep the listener, rather than closing it until restart.
                                 let Ok((stream, _peer)) = res else {
-                                    break;
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    continue;
                                 };
                                 let _ = stream.set_nodelay(true);
                                 let st = Arc::clone(&state);

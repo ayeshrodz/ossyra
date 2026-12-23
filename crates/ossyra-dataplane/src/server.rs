@@ -240,8 +240,11 @@ impl DataPlaneServer {
                 tokio::select! {
                     () = loop_accept_cancel.cancelled() => break,
                     res = listener.accept() => {
+                        // Accept errors such as running out of descriptors are transient: back off and
+                        // keep the listener, rather than closing it until restart.
                         let Ok((stream, peer)) = res else {
-                            break;
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
                         };
                         let _ = stream.set_nodelay(true);
                         let state = Arc::clone(&shared);
