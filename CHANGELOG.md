@@ -5,9 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.0-rc.1] - 2026-12-23
 
-- Running out of file descriptors no longer stops the proxy or admin listeners until restart.
+First release candidate.
 
 ### Added
 
@@ -29,3 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 - Encoded paths, query strings and form bodies cannot dodge block rules, and compressed bodies are
   refused where a rule blocks on the body.
+
+### Fixed
+
+- Running out of file descriptors no longer stops the proxy or admin listeners until restart.

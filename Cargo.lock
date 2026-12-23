@@ -503,7 +503,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ossyra"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-admin"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "bytes",
  "http",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-controlplane"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ossyra-domain",
  "ossyra-policy",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-dataplane"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-domain"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-net-spike"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-policy"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "arc-swap",
  "ossyra-domain",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-storage"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ossyra-domain",
  "rusqlite",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-telemetry"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ossyra-domain",
  "serde",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "ossyra-test-harness"
-version = "0.0.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "bytes",
  "http",
