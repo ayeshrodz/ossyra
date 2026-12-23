@@ -41,11 +41,13 @@ pub fn verify_bearer_token(
     let expected = secret_reader
         .read_secret(token_ref)
         .map_err(|e| AdminAuthError::Secret(e.to_string()))?;
+    // A token file written by hand usually ends in a newline; that is not part of the token.
+    let expected = expected.expose_bytes().trim_ascii_end();
     if expected.is_empty() {
         return Err(AdminAuthError::Unauthorized);
     }
 
-    let eq: bool = provided.as_bytes().ct_eq(expected.expose_bytes()).into();
+    let eq: bool = provided.as_bytes().ct_eq(expected).into();
     if eq {
         Ok(())
     } else {

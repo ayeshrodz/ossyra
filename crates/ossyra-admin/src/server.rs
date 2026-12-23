@@ -17,7 +17,8 @@ use ossyra_controlplane::{
     ControlPlaneError, ControlPlaneService, StaticProxyConfig, load_static_config_file,
 };
 use ossyra_domain::{
-    ActorRef, PolicyVersion, Route, SecretReader, SecretRef, SecretScope, SecurityPolicy, Upstream,
+    ActorRef, PolicyVersion, Route, SecretReader, SecretRef, SecretScope, SecurityPolicy,
+    SecurityPolicyId, Upstream,
 };
 use ossyra_telemetry::TelemetryMetrics;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use tokio_util::task::TaskTracker;
 use crate::auth::{
     AdminAuthError, validate_loopback_host, verify_bearer_token, verify_unix_peer_uid,
 };
+use crate::console;
 
 /// Default maximum request body size for admin mutations (1 MiB).
 pub const DEFAULT_ADMIN_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -326,6 +328,9 @@ async fn serve_admin_connection<IO>(
     }
 }
 
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_EVENT_LIMIT: u32 = 500;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposePolicyPayload {
@@ -360,9 +365,26 @@ async fn handle_admin_request(
     state: Arc<AdminState>,
     auth: HttpAuthMode,
 ) -> Response<Full<Bytes>> {
-    // Enforce Origin CSRF guard on all admin transports (reject even if header is non-UTF8).
-    if req.headers().contains_key(header::ORIGIN) {
+    // Origin CSRF guard: only the console served by this listener is same-origin. Everything else,
+    // including other pages on other local ports and `null`, is rejected.
+    if req.headers().contains_key(header::ORIGIN) && !is_own_origin(req.headers(), &auth) {
         return auth_error_response(AdminAuthError::ForbiddenOrigin);
+    }
+
+    if req.method() == Method::GET
+        && let Some(resp) = console::asset(req.uri().path())
+    {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok());
+        return match &auth {
+            HttpAuthMode::BearerToken { .. } => match validate_loopback_host(host) {
+                Ok(()) => resp,
+                Err(err) => auth_error_response(err),
+            },
+            HttpAuthMode::UnixPeer { .. } => resp,
+        };
     }
 
     let actor = match &auth {
@@ -398,6 +420,18 @@ async fn handle_admin_request(
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+
+    if method == Method::POST
+        && let Some((policy_id, step)) = path
+            .strip_prefix("/api/v1/policies/")
+            .and_then(|rest| rest.split_once('/'))
+    {
+        let Ok(policy_id) = policy_id.parse::<SecurityPolicyId>() else {
+            return error_json(StatusCode::BAD_REQUEST, "invalid policy id");
+        };
+        let step = step.to_owned();
+        return policy_step(req, &state, &actor, policy_id, &step).await;
+    }
 
     match (method, path.as_str()) {
         (Method::GET, "/api/v1/health") => {
@@ -550,12 +584,64 @@ async fn handle_admin_request(
                 Err(err) => cp_error_response(err),
             }
         }
+        (Method::POST, "/api/v1/rules") => {
+            let draft: console::RuleDraft = match read_json(req, state.max_body_bytes).await {
+                Ok(d) => d,
+                Err(resp) => return resp,
+            };
+            let (policy, version) = match draft.into_policy(&actor) {
+                Ok(built) => built,
+                Err(e) => return error_json(StatusCode::BAD_REQUEST, &e),
+            };
+            let (policy_id, version_id) = (policy.id, version.id);
+            match state.control_plane.propose_policy(&actor, policy, version) {
+                Ok(_) => json_response(
+                    StatusCode::CREATED,
+                    &serde_json::json!({
+                        "policy_id": policy_id.to_string(),
+                        "policy_version_id": version_id.to_string(),
+                    }),
+                ),
+                Err(err) => cp_error_response(err),
+            }
+        }
+        (Method::GET, "/api/v1/events") => {
+            let limit = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("limit=")))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(100)
+                .clamp(1, MAX_EVENT_LIMIT);
+            match state.control_plane.list_security_events(Some(limit)) {
+                Ok(events) => {
+                    let body: Vec<_> = events
+                        .into_iter()
+                        .map(|e| {
+                            serde_json::json!({
+                                "id": e.id.to_string(),
+                                "category": e.category,
+                                "severity": e.severity,
+                                "timestamp_nanos": e.timestamp.as_epoch_nanos(),
+                                "detail": serde_json::from_str::<serde_json::Value>(&e.payload_json)
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    json_response(StatusCode::OK, &body)
+                }
+                Err(err) => cp_error_response(err),
+            }
+        }
         (Method::GET, "/api/v1/audit") => {
             let chain = match state.control_plane.verify_audit_chain() {
                 Ok(c) => c,
                 Err(err) => return cp_error_response(err),
             };
-            let records = match state.control_plane.list_audit_records(None, Some(100)) {
+            let records = match state
+                .control_plane
+                .list_audit_records(chain.last_seq.map(|s| s.saturating_sub(100)), Some(100))
+            {
                 Ok(r) => r,
                 Err(err) => return cp_error_response(err),
             };
@@ -588,6 +674,14 @@ async fn handle_admin_request(
             )
         }
         (Method::POST, "/api/v1/reload") => {
+            let has_body = req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .is_some_and(|v| v != "0")
+                || req.headers().contains_key(header::TRANSFER_ENCODING);
+            if has_body && let Err(resp) = require_json_content_type(req.headers()) {
+                return resp;
+            }
             let body = match read_bounded_body(req, state.max_body_bytes).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
@@ -668,11 +762,90 @@ async fn read_bounded_body(
     max_bytes: usize,
 ) -> Result<Bytes, Response<Full<Bytes>>> {
     let limited = Limited::new(req.into_body(), max_bytes);
-    limited
-        .collect()
-        .await
-        .map(http_body_util::Collected::to_bytes)
-        .map_err(|_| error_json(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit"))
+    match tokio::time::timeout(BODY_READ_TIMEOUT, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) => Err(error_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds limit",
+        )),
+        Err(_) => Err(error_json(
+            StatusCode::REQUEST_TIMEOUT,
+            "request body timed out",
+        )),
+    }
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<T, Response<Full<Bytes>>> {
+    require_json_content_type(req.headers())?;
+    let body = read_bounded_body(req, max_bytes).await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| error_json(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")))
+}
+
+/// Drives one audited lifecycle step: validate, approve, activate or rollback.
+async fn policy_step(
+    req: Request<Incoming>,
+    state: &AdminState,
+    actor: &ActorRef,
+    policy_id: SecurityPolicyId,
+    step: &str,
+) -> Response<Full<Bytes>> {
+    let cp = &state.control_plane;
+    let max = state.max_body_bytes;
+    let result = match step {
+        "validate" => match read_json::<console::VersionPayload>(req, max).await {
+            Ok(p) => cp.validate_policy(actor, policy_id, p.version_id).map(drop),
+            Err(resp) => return resp,
+        },
+        "approve" => match read_json::<console::ApprovePayload>(req, max).await {
+            Ok(p) => cp
+                .approve_policy(actor, policy_id, p.version_id, p.rationale)
+                .map(drop),
+            Err(resp) => return resp,
+        },
+        "activate" => match read_json::<console::ActivatePayload>(req, max).await {
+            Ok(p) => cp
+                .activate_policy(actor, policy_id, p.version_id, p.canary, p.confirm_direct)
+                .map(drop),
+            Err(resp) => return resp,
+        },
+        "rollback" => match read_json::<console::RollbackPayload>(req, max).await {
+            Ok(p) => cp
+                .rollback_policy(actor, policy_id, p.confirm_unpin_emergency)
+                .map(drop),
+            Err(resp) => return resp,
+        },
+        _ => return error_json(StatusCode::NOT_FOUND, "unknown admin endpoint"),
+    };
+    match result {
+        Ok(()) => json_response(StatusCode::OK, &serde_json::json!({ "ok": true })),
+        Err(err) => cp_error_response(err),
+    }
+}
+
+/// True only for `Origin: http://<this request's loopback Host>` on the token-authenticated
+/// HTTP transport.
+fn is_own_origin(headers: &http::HeaderMap, auth: &HttpAuthMode) -> bool {
+    if !matches!(auth, HttpAuthMode::BearerToken { .. }) {
+        return false;
+    }
+    let single = |name| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(v), None) => v.to_str().ok(),
+            _ => None,
+        }
+    };
+    match (single(header::ORIGIN), single(header::HOST)) {
+        (Some(origin), Some(host)) => {
+            validate_loopback_host(Some(host)).is_ok()
+                && origin.strip_prefix("http://") == Some(host)
+        }
+        _ => false,
+    }
 }
 
 fn auth_error_response(err: AdminAuthError) -> Response<Full<Bytes>> {
@@ -682,7 +855,12 @@ fn auth_error_response(err: AdminAuthError) -> Response<Full<Bytes>> {
             StatusCode::FORBIDDEN
         }
         AdminAuthError::BadHost => StatusCode::BAD_REQUEST,
-        AdminAuthError::Secret(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        AdminAuthError::Secret(_) => {
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "admin authentication is unavailable",
+            );
+        }
     };
     error_json(status, &err.to_string())
 }
@@ -691,7 +869,10 @@ fn cp_error_response(err: ControlPlaneError) -> Response<Full<Bytes>> {
     let status = match err {
         ControlPlaneError::StaticOwnershipConflict { .. } => StatusCode::CONFLICT,
         ControlPlaneError::NotFound { .. } => StatusCode::NOT_FOUND,
-        ControlPlaneError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        // Never echo filesystem paths or SQLite internals to clients.
+        ControlPlaneError::Storage(_) => {
+            return error_json(StatusCode::SERVICE_UNAVAILABLE, "storage is unavailable");
+        }
         ControlPlaneError::Config(_)
         | ControlPlaneError::Compiler(_)
         | ControlPlaneError::PolicyLifecycle(_)
