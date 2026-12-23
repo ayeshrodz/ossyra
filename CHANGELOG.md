@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 ### Added
 
+- Active upstream health checks over TCP, reported in status, the console and metrics.
+
+### Added
+
 - HTTP/1.1 and HTTP/2 reverse proxy with TLS termination, load balancing, passive health tracking
   and circuit breaking.
 - Policy lifecycle (draft, validate, approve, activate, roll back) with a hash-chained audit trail.
