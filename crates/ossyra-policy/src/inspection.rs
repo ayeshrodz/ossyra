@@ -27,7 +27,7 @@ impl CompiledInspectionRule {
                 let lps = build_kmp_table(&lower);
                 Some((lower, lps))
             }
-            InspectionMatcher::StartsWith(_) | InspectionMatcher::MaxLengthExceeded { .. } => None,
+            InspectionMatcher::StartsWith(_) | InspectionMatcher::MaxLengthExceeded(_) => None,
         };
         Ok(Self { rule, kmp_lower })
     }
@@ -102,18 +102,18 @@ fn match_bytes(rule: &CompiledInspectionRule, haystack: &[u8]) -> bool {
 }
 
 /// Evaluates a metadata [`CompiledInspectionRule`] (`HeaderValue`, `QueryString`, or `Path`)
-/// in deterministic linear time.
+/// in deterministic linear time. Accepts raw header value bytes (`obs-text` safe).
 #[must_use]
 pub fn inspect_request_metadata(
     rule: &CompiledInspectionRule,
     path: &str,
     query: Option<&str>,
-    headers: &[(&str, &str)],
+    headers: &[(&str, &[u8])],
 ) -> bool {
     match &rule.rule.target {
         InspectionTarget::HeaderValue { name } => headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes(rule, v.as_bytes())),
+            .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes(rule, v)),
         InspectionTarget::QueryString => query.is_some_and(|q| match_bytes(rule, q.as_bytes())),
         InspectionTarget::Path => match_bytes(rule, path.as_bytes()),
         InspectionTarget::BoundedBodyPrefix { .. } => false,
@@ -126,12 +126,12 @@ pub(crate) fn inspect_request_metadata_raw(
     rule: &InspectionRule,
     path: &str,
     query: Option<&str>,
-    headers: &[(&str, &str)],
+    headers: &[(&str, &[u8])],
 ) -> bool {
     match &rule.target {
-        InspectionTarget::HeaderValue { name } => headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case(name) && match_bytes_raw(&rule.matcher, v.as_bytes())
-        }),
+        InspectionTarget::HeaderValue { name } => headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(name) && match_bytes_raw(&rule.matcher, v)),
         InspectionTarget::QueryString => {
             query.is_some_and(|q| match_bytes_raw(&rule.matcher, q.as_bytes()))
         }
@@ -199,6 +199,51 @@ pub fn inspect_body_prefix(rule: &CompiledInspectionRule, prefix: &[u8]) -> bool
     match_bytes(rule, bounded)
 }
 
+/// Compiled boolean predicate tree for deferred bounded body-prefix evaluation.
+///
+/// Produced by partially evaluating non-body metadata leaves during [`crate::evaluate`] while
+/// preserving `All`, `Any`, and `Not` boolean combinators intact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompiledBodyCondition {
+    /// A single `BoundedBodyPrefix` inspection leaf.
+    Rule(CompiledInspectionRule),
+    /// Conjunction: all child conditions must evaluate to `true`.
+    All(Vec<CompiledBodyCondition>),
+    /// Disjunction: at least one child condition must evaluate to `true`.
+    Any(Vec<CompiledBodyCondition>),
+    /// Negation: inverts the child condition result.
+    Not(Box<CompiledBodyCondition>),
+}
+
+impl CompiledBodyCondition {
+    /// Evaluates this boolean predicate tree against the peeked body `prefix`.
+    #[must_use]
+    pub fn evaluate(&self, prefix: &[u8]) -> bool {
+        match self {
+            Self::Rule(rule) => inspect_body_prefix(rule, prefix),
+            Self::All(children) => children.iter().all(|c| c.evaluate(prefix)),
+            Self::Any(children) => children.iter().any(|c| c.evaluate(prefix)),
+            Self::Not(inner) => !inner.evaluate(prefix),
+        }
+    }
+
+    /// Returns the maximum bounded body-prefix window required by any leaf in this tree,
+    /// capped at [`MAX_BODY_INSPECT_BYTES`].
+    #[must_use]
+    pub fn max_inspect_bytes(&self) -> usize {
+        let raw = match self {
+            Self::Rule(rule) => rule.body_inspect_bytes().unwrap_or(0),
+            Self::All(children) | Self::Any(children) => children
+                .iter()
+                .map(Self::max_inspect_bytes)
+                .max()
+                .unwrap_or(0),
+            Self::Not(inner) => inner.max_inspect_bytes(),
+        };
+        raw.min(MAX_BODY_INSPECT_BYTES)
+    }
+}
+
 /// Action carried by a deferred [`BodyInspectionPolicy`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BodyInspectionAction {
@@ -215,14 +260,14 @@ pub enum BodyInspectionAction {
     Advisory(AdvisoryAction),
 }
 
-/// Policy whose non-body conditions matched and which requires inspecting the bounded body prefix.
+/// Policy whose metadata conditions partially evaluated to a deferred bounded body-prefix AST.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BodyInspectionPolicy {
     pub policy_id: SecurityPolicyId,
     pub version_id: PolicyVersionId,
     pub scope: PolicyScope,
     pub priority: i32,
-    pub body_rules: Vec<CompiledInspectionRule>,
+    pub body_condition: CompiledBodyCondition,
     pub action: BodyInspectionAction,
 }
 
@@ -281,14 +326,7 @@ pub fn evaluate_body_inspection_policies(
     let mut winning_enforcement: Option<&BodyInspectionPolicy> = None;
 
     for policy in policies {
-        if policy.body_rules.is_empty() {
-            continue;
-        }
-        let matched = policy
-            .body_rules
-            .iter()
-            .all(|rule| inspect_body_prefix(rule, prefix));
-        if !matched {
+        if !policy.body_condition.evaluate(prefix) {
             continue;
         }
         match &policy.action {
@@ -348,7 +386,7 @@ mod tests {
     use ossyra_domain::{SecurityEventCategory, Severity};
 
     #[test]
-    fn kmp_ascii_case_insensitive_header_query_and_path_matching() {
+    fn kmp_ascii_case_insensitive_header_query_and_path_matching_including_obs_text() {
         let header_rule = CompiledInspectionRule::compile(InspectionRule {
             target: InspectionTarget::HeaderValue {
                 name: "x-forwarded-host".to_owned(),
@@ -360,13 +398,20 @@ mod tests {
             &header_rule,
             "/api",
             None,
-            &[("X-Forwarded-Host", "sub.EvIl.ExAmPlE:443")],
+            &[("X-Forwarded-Host", b"sub.EvIl.ExAmPlE:443")],
+        ));
+        // Non-UTF8 obs-text byte (0x80) in header value MUST still be inspected & matched.
+        assert!(inspect_request_metadata(
+            &header_rule,
+            "/api",
+            None,
+            &[("X-Forwarded-Host", b"sub.evil.example\x80")],
         ));
         assert!(!inspect_request_metadata(
             &header_rule,
             "/api",
             None,
-            &[("X-Other", "evil.example")],
+            &[("X-Other", b"evil.example")],
         ));
 
         let query_rule = CompiledInspectionRule::compile(InspectionRule {
@@ -420,29 +465,51 @@ mod tests {
     }
 
     #[test]
-    fn bounded_body_prefix_caps_inspection_window_and_collects_advisories() {
-        let rule = CompiledInspectionRule::compile(InspectionRule {
+    fn bounded_body_prefix_caps_inspection_window_and_evaluates_boolean_ast() {
+        let rule_a = CompiledInspectionRule::compile(InspectionRule {
             target: InspectionTarget::BoundedBodyPrefix {
                 max_inspect_bytes: 16,
             },
             matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("drop table".to_owned()),
         })
         .unwrap();
+        let rule_b = CompiledInspectionRule::compile(InspectionRule {
+            target: InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 32,
+            },
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("xp_cmdshell".to_owned()),
+        })
+        .unwrap();
 
-        // Payload within first 16 bytes -> matches.
-        assert!(inspect_body_prefix(&rule, b"0123DrOp TaBlE99"));
-        // Payload starting past byte 16 -> NOT inspected (strictly bounded).
+        // Payload within first 16 bytes -> matches; past byte 16 -> not inspected.
+        assert!(inspect_body_prefix(&rule_a, b"0123DrOp TaBlE99"));
         assert!(!inspect_body_prefix(
-            &rule,
+            &rule_a,
             b"0123456789abcdefDROP TABLE users"
         ));
+
+        // Any([rule_a, rule_b]) matches if EITHER matches (NOT flattened to AND).
+        let any_ast = CompiledBodyCondition::Any(vec![
+            CompiledBodyCondition::Rule(rule_a.clone()),
+            CompiledBodyCondition::Rule(rule_b.clone()),
+        ]);
+        assert_eq!(any_ast.max_inspect_bytes(), 32);
+        assert!(any_ast.evaluate(b"exec xp_cmdshell"));
+        assert!(any_ast.evaluate(b"DROP TABLE t"));
+        assert!(!any_ast.evaluate(b"benign payload"));
+
+        // Not(rule_a) negates cleanly.
+        let not_ast =
+            CompiledBodyCondition::Not(Box::new(CompiledBodyCondition::Rule(rule_a.clone())));
+        assert!(!not_ast.evaluate(b"DROP TABLE t"));
+        assert!(not_ast.evaluate(b"benign payload"));
 
         let adv_policy = BodyInspectionPolicy {
             policy_id: SecurityPolicyId::new(),
             version_id: PolicyVersionId::new(),
             scope: PolicyScope::Global,
             priority: 10,
-            body_rules: vec![rule.clone()],
+            body_condition: CompiledBodyCondition::Rule(rule_a.clone()),
             action: BodyInspectionAction::Advisory(AdvisoryAction::EmitSecurityEvent {
                 category: SecurityEventCategory::PolicyViolation,
                 severity: Severity::Medium,
@@ -453,7 +520,7 @@ mod tests {
             version_id: PolicyVersionId::new(),
             scope: PolicyScope::Global,
             priority: 20,
-            body_rules: vec![rule],
+            body_condition: any_ast,
             action: BodyInspectionAction::Deny {
                 status_code: 403,
                 reason_code: "body-sqli".to_owned(),

@@ -22,8 +22,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use ossyra_domain::{
     AdvisoryAction, ApplicationId, ForwardedHeaderStrategy, HttpMethod, ListenerId, ListenerLimits,
-    ListenerTimeouts, MAX_BODY_INSPECT_BYTES, NormalizedPath, PolicyVersionId, Provenance, RouteId,
-    SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
+    ListenerTimeouts, MAX_BODY_INSPECT_BYTES, NormalizedPath, PolicyScope, PolicyVersionId,
+    Provenance, RouteId, SecurityEventCategory, SecurityEventId, Severity, SsrfPolicy, Timestamp,
+    UpstreamId,
 };
 use ossyra_policy::{
     AppliedAdvisory, AppliedRateLimit, BodyInspectionOutcome, EvaluationDecision,
@@ -171,6 +172,7 @@ struct SharedState {
     metrics: Arc<TelemetryMetrics>,
     health: Arc<DataPlaneHealthView>,
     last_pruned_generation: AtomicU64,
+    prune_lock: Mutex<()>,
 }
 
 /// Production edge data-plane server.
@@ -216,6 +218,7 @@ impl DataPlaneServer {
             metrics,
             health,
             last_pruned_generation: AtomicU64::new(initial_gen),
+            prune_lock: Mutex::new(()),
         });
 
         let tls_mode = config.tls;
@@ -443,7 +446,7 @@ async fn handle_request(
     let snapshot = state.snapshots.load();
     let snapshot_gen = snapshot.metadata.generation;
     state.health.set_snapshot_generation(snapshot_gen);
-    maybe_prune_for_generation(&state, &snapshot, snapshot_gen);
+    maybe_prune_for_generation(&state, snapshot_gen);
 
     let raw_path_and_query = req
         .uri()
@@ -541,19 +544,16 @@ async fn handle_request(
         },
     };
 
-    // Snapshot headers for policy & rate-limit evaluation.
-    let header_pairs: Vec<(String, String)> = req
+    // Snapshot raw header bytes (preserving obs-text >= 0x80 so policy inspection & rate limits
+    // can never be bypassed by appending non-UTF8 bytes).
+    let header_pairs: Vec<(String, Vec<u8>)> = req
         .headers()
         .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_owned(), s.to_owned()))
-        })
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
         .collect();
-    let header_refs: Vec<(&str, &str)> = header_pairs
+    let header_refs: Vec<(&str, &[u8])> = header_pairs
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
 
     let eval_req = EvaluationRequest {
@@ -569,9 +569,13 @@ async fn handle_request(
     let decision = evaluate(&snapshot, &eval_req);
 
     let redacted_path = RedactionRules::strip_query_string(&raw_path_and_query).to_owned();
+    let lossy_headers: Vec<(String, String)> = header_pairs
+        .iter()
+        .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
+        .collect();
     let redacted_headers = state
         .redaction_rules
-        .redact_headers(header_refs.iter().copied());
+        .redact_headers(lossy_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
     let mut matched_app_id = None;
     let mut matched_route_id = None;
@@ -778,9 +782,16 @@ async fn handle_request(
                 trusted_tenant: None,
                 headers: &header_refs,
             };
+            // ADR-0003 §2.1: Enforce Stage 2 Global rate limits first, then run deferred
+            // bounded body-prefix inspection, and only charge Application/Route rate-limit
+            // buckets if body inspection allows the request.
+            let (global_rate_limits, scoped_rate_limits): (Vec<_>, Vec<_>) = rate_limits
+                .into_iter()
+                .partition(|r| matches!(r.scope, PolicyScope::Global));
+
             if let Some(retry_after) = enforce_rate_limits(
                 &state,
-                &rate_limits,
+                &global_rate_limits,
                 &rl_ctx,
                 started,
                 now_ts,
@@ -912,21 +923,33 @@ async fn handle_request(
 
                 match inspected_req {
                     Ok(ready_req) => {
-                        state
-                            .metrics
-                            .record_policy_decision(PolicyDecisionAction::Allow);
-                        forward_to_upstream(
-                            ready_req,
-                            downstream_version,
-                            &snapshot,
-                            upstream_id,
-                            &rewritten_path,
-                            raw_query.as_deref(),
+                        if let Some(retry_after) = enforce_rate_limits(
                             &state,
-                            h1_rejected,
+                            &scoped_rate_limits,
+                            &rl_ctx,
                             started,
-                        )
-                        .await
+                            now_ts,
+                            &redacted_path,
+                            snapshot_gen,
+                        ) {
+                            rate_limited_response(retry_after, downstream_version)
+                        } else {
+                            state
+                                .metrics
+                                .record_policy_decision(PolicyDecisionAction::Allow);
+                            forward_to_upstream(
+                                ready_req,
+                                downstream_version,
+                                &snapshot,
+                                upstream_id,
+                                &rewritten_path,
+                                raw_query.as_deref(),
+                                &state,
+                                h1_rejected,
+                                started,
+                            )
+                            .await
+                        }
                     }
                     Err(blocked_resp) => blocked_resp,
                 }
@@ -1070,36 +1093,33 @@ async fn forward_to_upstream(
     }
 }
 
-fn maybe_prune_for_generation(
-    state: &SharedState,
-    snapshot: &ossyra_policy::CompiledRuntimeSnapshot,
-    snapshot_gen: u64,
-) {
-    let mut observed = state.last_pruned_generation.load(Ordering::Acquire);
-    while snapshot_gen > observed {
-        match state.last_pruned_generation.compare_exchange(
-            observed,
-            snapshot_gen,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                let active_versions: HashSet<PolicyVersionId> = snapshot
-                    .metadata
-                    .policy_versions
-                    .values()
-                    .copied()
-                    .collect();
-                let _ = state.rate_limiter.prune_inactive(&active_versions);
-                let active_pools = UpstreamTransportPool::active_keys_for_snapshot(snapshot);
-                let _ = state.transport_pool.prune_inactive(&active_pools);
-                return;
-            }
-            Err(current) => observed = current,
-        }
+/// Hard cap on the number of frames read during bounded body-prefix peeking to prevent
+/// zero-length or 1-byte frame amplification DoS.
+const MAX_PREFIX_PEEK_FRAMES: usize = 1024;
+
+fn maybe_prune_for_generation(state: &SharedState, snapshot_gen: u64) {
+    if snapshot_gen <= state.last_pruned_generation.load(Ordering::Acquire) {
+        return;
     }
+    let _guard = state.prune_lock.lock().expect("prune lock poisoned");
+    let latest = state.snapshots.load();
+    let latest_gen = latest.metadata.generation;
+    if latest_gen <= state.last_pruned_generation.load(Ordering::Acquire) {
+        return;
+    }
+    let active_versions: HashSet<PolicyVersionId> =
+        latest.metadata.policy_versions.values().copied().collect();
+    let _ = state.rate_limiter.prune_inactive(&active_versions);
+    let active_pools = UpstreamTransportPool::active_keys_for_snapshot(&latest);
+    let _ = state.transport_pool.prune_inactive(&active_pools);
+    let active_upstreams: HashSet<UpstreamId> = latest.upstreams.keys().copied().collect();
+    let _ = state.pool_mgr.prune_inactive(&active_upstreams);
+    state
+        .last_pruned_generation
+        .store(latest_gen, Ordering::Release);
 }
 
+#[derive(Debug)]
 enum BodyPeekError {
     ClientTimeout,
     ClientReadError,
@@ -1164,12 +1184,20 @@ async fn peek_bounded_body_prefix(
     let (parts, mut body) = req.into_parts();
     let mut inspect_buf = Vec::with_capacity(cap.min(4096));
     let mut buffered = VecDeque::new();
+    let mut frames_read = 0usize;
     let mut reached_eof = false;
 
     while inspect_buf.len() < cap {
         match body.frame().await {
             Some(Ok(frame)) => {
+                frames_read += 1;
+                if frames_read > MAX_PREFIX_PEEK_FRAMES {
+                    return Err(BodyPeekError::ClientReadError);
+                }
                 if let Some(data) = frame.data_ref() {
+                    if data.is_empty() {
+                        continue;
+                    }
                     let remaining = cap - inspect_buf.len();
                     let take = remaining.min(data.len());
                     inspect_buf.extend_from_slice(&data[..take]);
@@ -1367,4 +1395,55 @@ fn reject_response(status: StatusCode, version: Version) -> Response<BoxBody> {
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FrameFloodBody {
+        frames: VecDeque<Frame<Bytes>>,
+    }
+
+    impl Body for FrameFloodBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.frames.pop_front().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_bounded_body_prefix_caps_frame_count_and_skips_empty_frames() {
+        // 1. Exceeding MAX_PREFIX_PEEK_FRAMES with zero-length frames MUST fail closed.
+        let flood_frames: VecDeque<Frame<Bytes>> = (0..=MAX_PREFIX_PEEK_FRAMES)
+            .map(|_| Frame::data(Bytes::new()))
+            .collect();
+        let req = Request::new(
+            FrameFloodBody {
+                frames: flood_frames,
+            }
+            .boxed_unsync(),
+        );
+        let res = peek_bounded_body_prefix(req, 1024).await;
+        assert!(matches!(res, Err(BodyPeekError::ClientReadError)));
+
+        // 2. Empty frames interleaved with real data under the frame cap are skipped and data replays intact.
+        let mut mixed = VecDeque::new();
+        for _ in 0..10 {
+            mixed.push_back(Frame::data(Bytes::new()));
+        }
+        mixed.push_back(Frame::data(Bytes::from_static(b"hello ")));
+        mixed.push_back(Frame::data(Bytes::new()));
+        mixed.push_back(Frame::data(Bytes::from_static(b"world")));
+        let req2 = Request::new(FrameFloodBody { frames: mixed }.boxed_unsync());
+        let (prefix, replayed_req) = peek_bounded_body_prefix(req2, 64).await.unwrap();
+        assert_eq!(prefix, b"hello world");
+        let collected = replayed_req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&collected[..], b"hello world");
+    }
 }

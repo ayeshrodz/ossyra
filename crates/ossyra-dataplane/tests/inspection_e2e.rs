@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ossyra_dataplane::{
     DataPlaneConfig, DataPlaneServer, ListenerTlsMode, RateLimitDecision, RateLimitRequestContext,
-    RateLimiter, SystemDnsResolver, UpstreamTransportPool,
+    RateLimiter, SystemDnsResolver, UpstreamPoolManager, UpstreamTransportPool,
 };
 use ossyra_domain::{
     ActorRef, AdvisoryAction, Application, ApplicationId, CircuitBreakerConfig, ConfigOrigin,
@@ -257,6 +257,17 @@ async fn header_query_path_inspection_blocks_malicious_payload_with_zero_upstrea
     .await
     .unwrap();
     assert_eq!(r_h.status_code, Some(403));
+
+    // 2b. A non-UTF8 obs-text byte (\x80) must never slip past inspection: HTTP/1 framing rejects
+    // it fail-closed (400) before policy evaluation. Policy-level byte matching covers HTTP/2.
+    let r_obs = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"GET /api/search HTTP/1.1\r\nHost: inspect.ossyra.test\r\nUser-Agent: SQLMap/1.7\x80\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_obs.status_code, Some(400));
     assert_eq!(upstream.captured_requests().len(), 0);
 
     // 3. Clean request -> 200 OK.
@@ -487,4 +498,140 @@ fn rate_limiter_and_transport_pool_prune_inactive_entries() {
     let pruned_pools = pool.prune_inactive(&HashSet::new());
     assert_eq!(pruned_pools, 2);
     assert_eq!(pool.cached_pool_count(), 0);
+
+    // 3. UpstreamPoolManager::prune_inactive removes retired upstream circuit-breaker state.
+    let mgr = UpstreamPoolManager::new();
+    let _ = mgr.select_target(&up1, now).unwrap();
+    let _ = mgr.select_target(&up2, now).unwrap();
+    assert_eq!(mgr.tracked_upstream_count(), 2);
+    assert_eq!(mgr.prune_inactive(&HashSet::from([up1.id])), 1);
+    assert_eq!(mgr.tracked_upstream_count(), 1);
+}
+
+#[tokio::test]
+async fn body_inspection_deny_does_not_charge_route_rate_limit_bucket() {
+    let upstream = TestUpstream::start(TestUpstreamConfig::default())
+        .await
+        .unwrap();
+
+    let up = make_http_upstream("api", upstream.addr());
+    let app = make_app("api", "rl-body.ossyra.test", up.id);
+    let route = make_route(app.id, up.id, "/upload", &[HttpMethod::Post]);
+    let listener_id = ListenerId::new();
+
+    // Tight Route RateLimit (burst=1, limit=1/60s) + Route BoundedBodyPrefix Deny.
+    let (route_rl_pol, route_rl_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        10,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::RateLimit {
+            limit: 1,
+            window_secs: 60,
+            burst: 1,
+            key: RateLimitKey::Route,
+            max_tracked_keys: 16,
+            overflow_policy: RateLimitOverflowPolicy::FailClosed,
+        }),
+        vec![],
+    );
+    let (body_deny_pol, body_deny_ver) = make_policy(
+        PolicyScope::Route(route.id),
+        50,
+        Provenance::Declared,
+        PolicyActionSpec::Enforce(HardEnforcementActionSpec::Deny {
+            status_code: 403,
+            reason_code: "body-blocked".to_owned(),
+            pinned_emergency: false,
+        }),
+        vec![PolicyCondition::Inspect(InspectionRule {
+            target: InspectionTarget::BoundedBodyPrefix {
+                max_inspect_bytes: 1024,
+            },
+            matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("malicious".to_owned()),
+        })],
+    );
+
+    let snapshot = SnapshotCompiler::compile(
+        SnapshotCompileInput {
+            applications: vec![app],
+            routes: vec![route],
+            upstreams: vec![up],
+            policies: vec![(route_rl_pol, route_rl_ver), (body_deny_pol, body_deny_ver)],
+            listeners: vec![ListenerRuntimePolicy {
+                listener_id,
+                tls: None,
+                limits: ListenerLimits::default(),
+                timeouts: ListenerTimeouts::default(),
+                forwarded_header_policy: ForwardedHeaderPolicy::default(),
+                trusted_proxy_ids: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        1,
+        ts(100),
+    )
+    .unwrap();
+    let publisher = SnapshotPublisher::new(snapshot, 4);
+    let drops = Arc::new(TelemetryDropCounters::new());
+    let (emitter, _consumer) =
+        telemetry_channel_with_counters(TelemetryConfig::default(), Arc::clone(&drops)).unwrap();
+    let metrics = Arc::new(TelemetryMetrics::new(drops));
+    let health = Arc::new(DataPlaneHealthView::new(Arc::clone(&metrics)));
+
+    let handle = DataPlaneServer::start(
+        DataPlaneConfig {
+            listener_id,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: ListenerTlsMode::PlaintextHttp1,
+            limits: ListenerLimits::default(),
+            timeouts: ListenerTimeouts::default(),
+            ssrf_policy: Arc::new(SsrfPolicy::default()),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            redaction_rules: RedactionRules::default(),
+            dns_resolver: None,
+            upstream_tls_override: None,
+        },
+        publisher.reader(),
+        emitter,
+        metrics,
+        health,
+    )
+    .await
+    .unwrap();
+
+    // Send 3 malicious POSTs: all MUST return 403 and MUST NOT consume the Route rate-limit token.
+    for _ in 0..3 {
+        let resp = RawHttpClient::send_tcp(
+            handle.addr(),
+            b"POST /upload HTTP/1.1\r\nHost: rl-body.ossyra.test\r\nContent-Length: 14\r\nConnection: close\r\n\r\nbody malicious",
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status_code, Some(403));
+    }
+    assert_eq!(upstream.captured_requests().len(), 0);
+
+    // Next clean POST MUST still succeed (200 OK) because the 1-token Route bucket was NOT charged!
+    let clean_ok = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"POST /upload HTTP/1.1\r\nHost: rl-body.ossyra.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbody clean",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_ok.status_code, Some(200));
+
+    // Subsequent clean POST MUST now hit 429 Too Many Requests (proving Route RL is active).
+    let clean_rl = RawHttpClient::send_tcp(
+        handle.addr(),
+        b"POST /upload HTTP/1.1\r\nHost: rl-body.ossyra.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbody clean",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_rl.status_code, Some(429));
+
+    handle.shutdown().await;
+    upstream.shutdown().await;
 }

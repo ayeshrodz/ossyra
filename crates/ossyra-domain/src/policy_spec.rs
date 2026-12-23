@@ -195,6 +195,7 @@ pub const MAX_INSPECTION_LENGTH_LIMIT: usize = 1_048_576;
 
 /// Target surface inspected by a declarative [`InspectionRule`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum InspectionTarget {
     /// Case-insensitive HTTP header name (validated as non-empty RFC 9110 `tchar` token).
     HeaderValue { name: String },
@@ -208,6 +209,7 @@ pub enum InspectionTarget {
 
 /// Deterministic, O(N), ReDoS-free matcher for [`InspectionRule`] (zero regex).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum InspectionMatcher {
     /// ASCII case-insensitive substring match (`1..=256` bytes).
     ContainsAsciiCaseInsensitive(String),
@@ -267,6 +269,25 @@ impl InspectionRule {
             _ => {}
         }
 
+        if let InspectionTarget::BoundedBodyPrefix { max_inspect_bytes } = self.target {
+            match &self.matcher {
+                InspectionMatcher::MaxLengthExceeded(limit) if *limit >= max_inspect_bytes => {
+                    return Err(PolicySpecError(
+                        "BoundedBodyPrefix MaxLengthExceeded limit must be strictly less than max_inspect_bytes",
+                    ));
+                }
+                InspectionMatcher::ContainsAsciiCaseInsensitive(pat)
+                | InspectionMatcher::StartsWith(pat)
+                    if pat.len() > max_inspect_bytes =>
+                {
+                    return Err(PolicySpecError(
+                        "BoundedBodyPrefix pattern length must not exceed max_inspect_bytes",
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         Ok(())
     }
 
@@ -308,6 +329,17 @@ impl PolicyCondition {
             Self::Not(inner) => inner.validate(),
             Self::Inspect(rule) => rule.validate(),
             _ => Ok(()),
+        }
+    }
+
+    /// Returns `true` if this condition tree contains any `BoundedBodyPrefix` inspection rule.
+    #[must_use]
+    pub fn has_body_inspection(&self) -> bool {
+        match self {
+            Self::All(inner) | Self::Any(inner) => inner.iter().any(Self::has_body_inspection),
+            Self::Not(inner) => inner.has_body_inspection(),
+            Self::Inspect(rule) => rule.body_inspect_bytes().is_some(),
+            _ => false,
         }
     }
 }
@@ -381,6 +413,23 @@ impl PolicyVersion {
         }
         for cond in &self.conditions {
             cond.validate()?;
+        }
+        if self
+            .conditions
+            .iter()
+            .any(PolicyCondition::has_body_inspection)
+            && matches!(
+                self.action_spec,
+                PolicyActionSpec::Enforce(
+                    HardEnforcementActionSpec::Allow
+                        | HardEnforcementActionSpec::RateLimit { .. }
+                        | HardEnforcementActionSpec::RerouteToPool { .. }
+                )
+            )
+        {
+            return Err(PolicySpecError(
+                "BoundedBodyPrefix inspection is only supported with Deny, TemporaryRestriction, or Advisory actions",
+            ));
         }
         if let PolicyActionSpec::Enforce(HardEnforcementActionSpec::RateLimit { key, .. }) =
             &self.action_spec
@@ -500,8 +549,94 @@ mod tests {
             assert!(r.validate().is_err());
         }
 
-        // Reject unknown fields via serde.
+        // Reject unreachable BoundedBodyPrefix matcher bounds.
+        assert!(
+            InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 16,
+                },
+                matcher: InspectionMatcher::MaxLengthExceeded(16),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 16,
+                },
+                matcher: InspectionMatcher::MaxLengthExceeded(32),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 16,
+                },
+                matcher: InspectionMatcher::MaxLengthExceeded(15),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            InspectionRule {
+                target: InspectionTarget::BoundedBodyPrefix {
+                    max_inspect_bytes: 4,
+                },
+                matcher: InspectionMatcher::StartsWith("12345".to_owned()),
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Reject unknown fields via serde on InspectionRule and InspectionTarget.
         let bad_json = r#"{"target":"QueryString","matcher":{"StartsWith":"x"},"extra":true}"#;
         assert!(serde_json::from_str::<InspectionRule>(bad_json).is_err());
+        let bad_target = r#"{"HeaderValue":{"name":"x-a","extra":1}}"#;
+        assert!(serde_json::from_str::<InspectionTarget>(bad_target).is_err());
+
+        // Reject BoundedBodyPrefix on unsupported enforcement actions (Allow/RateLimit/Reroute).
+        for action in [
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::Allow),
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::RateLimit {
+                limit: 10,
+                window_secs: 60,
+                burst: 5,
+                key: RateLimitKey::default_client_ip(),
+                max_tracked_keys: 100,
+                overflow_policy: RateLimitOverflowPolicy::default(),
+            }),
+            PolicyActionSpec::Enforce(HardEnforcementActionSpec::RerouteToPool {
+                target_upstream_id: UpstreamId::new(),
+            }),
+        ] {
+            let ver = PolicyVersion {
+                id: PolicyVersionId::new(),
+                policy_id: SecurityPolicyId::new(),
+                version: 1,
+                schema_version: 1,
+                lifecycle_state: PolicyLifecycleState::Active,
+                conditions: vec![PolicyCondition::Inspect(InspectionRule {
+                    target: InspectionTarget::BoundedBodyPrefix {
+                        max_inspect_bytes: 64,
+                    },
+                    matcher: InspectionMatcher::ContainsAsciiCaseInsensitive("bad".to_owned()),
+                })],
+                action_spec: action,
+                priority: 10,
+                effective_from: None,
+                expires_at: None,
+                provenance: Provenance::Declared,
+                evidence: Vec::new(),
+                proposed_by: ActorRef::new("operator", "alice"),
+                approval: None,
+                simulation_report_id: None,
+                content_digest: Sha256Digest::compute("ossyra.policy.v1", b"test"),
+                created_at: Timestamp::from_epoch_millis(1000),
+            };
+            assert!(ver.validate().is_err());
+        }
     }
 }
