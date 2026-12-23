@@ -30,15 +30,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-command -v cargo >/dev/null || { echo "Rust is required: https://rustup.rs" >&2; exit 1; }
-command -v cc >/dev/null || { echo "A C compiler is required (e.g. build-essential)." >&2; exit 1; }
-
-echo "Building (the first build takes a few minutes)..."
-(cd "$here" && cargo build --release --locked -p ossyra)
+if [ ! -f "${here}/Cargo.toml" ] && [ -x "${here}/ossyra" ]; then
+  # A release archive ships the binary next to this script.
+  prebuilt="${here}/ossyra"
+else
+  command -v cargo >/dev/null || { echo "Rust is required: https://rustup.rs" >&2; exit 1; }
+  command -v cc >/dev/null || { echo "A C compiler is required (e.g. build-essential)." >&2; exit 1; }
+  echo "Building (the first build takes a few minutes)..."
+  (cd "$here" && cargo build --release --locked -p ossyra)
+  prebuilt=""
+fi
 target_dir="${CARGO_TARGET_DIR:-${here}/target}"
 # Cargo ran in $here, so a relative target directory is relative to it.
 case "$target_dir" in /*) ;; *) target_dir="${here}/${target_dir}" ;; esac
-built="${target_dir}/release/ossyra"
+built="${prebuilt:-${target_dir}/release/ossyra}"
 install -D -m 0755 "$built" "${bin_dir}/ossyra"
 
 if [ -f "${config_dir}/ossyra.toml" ]; then
@@ -50,7 +55,9 @@ fi
 if [ "$service" = yes ]; then
   install -D -m 0644 "${here}/deploy/ossyra.service" "$unit"
   # Point the unit at the directory set up above, which XDG_CONFIG_HOME may have moved.
-  sed -i "s|--dir %h/.config/ossyra|--dir \"${config_dir}\"|" "$unit"
+  # Escape what sed treats specially in a replacement, and % which systemd expands.
+  unit_dir="$(printf '%s' "$config_dir" | sed -e 's/%/%%/g' -e 's/[\\&|]/\\&/g')"
+  sed -i "s|--dir %h/.config/ossyra|--dir \"${unit_dir}\"|" "$unit"
   systemctl --user daemon-reload
   systemctl --user enable ossyra.service
   systemctl --user restart ossyra.service

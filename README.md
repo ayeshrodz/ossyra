@@ -70,6 +70,8 @@ The starter listener speaks HTTP/1.1. To also offer HTTP/2 over TLS, set
 - No active health checks: an upstream is only marked unhealthy after real requests fail.
 - No automatic canary rollback or incident grouping.
 - OpenAPI import and drift detection exist as a library, not yet in the console or API.
+- While a rule blocks on the body, compressed request bodies are refused (HTTP 415) on the routes
+  it covers, because they cannot be inspected.
 - Rules match literal text, not patterns. Body rules decode form encoding but not JSON escapes, so treat
   them as a safety net, not as your application's input validation.
 - The console only listens on the local machine. To reach it from elsewhere, use an SSH tunnel.
