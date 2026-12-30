@@ -229,7 +229,7 @@ jobs:
           if [ -f Cargo.lock ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
       - name: Install cargo-audit
         if: steps.lockfile.outputs.exists == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-audit
       - name: Run cargo-audit (deny warnings)
